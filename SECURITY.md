@@ -21,10 +21,11 @@ carries no key, no picture and nothing about you or the session; like any reques
 GitHub your network address. `--no-update-check` turns it off.
 
 Nothing is sent anywhere else. The app keeps a log of each session on your Mac, in
-`~/Library/Logs/OpenSkyDrive` (the newest 30). It holds what was said and which commands
-ran. Text the model typed is recorded only as a length, but what you say is recorded as the
-service transcribed it, so anything you dictate is in the log. `--no-log` turns the log off.
-Pictures and audio are not stored.
+`~/Library/Logs/OpenSkyDrive` (the newest 30); on Linux it is under
+`$XDG_STATE_HOME/openskydrive` (or `~/.local/state/openskydrive`). It holds what was said and
+which commands ran. Text the model typed is recorded only as a length, but what you say is
+recorded as the service transcribed it, so anything you dictate is in the log. `--no-log`
+turns the log off. Pictures and audio are not stored.
 
 ## What the model can do
 
@@ -57,9 +58,13 @@ session running unattended, and do not run one while sensitive material is visib
   download against the checksum published beside it, which guards against a damaged
   download, not against a compromised release. macOS asks for the permissions and for
   keychain access again after each update, because the signature changes.
+- On Linux (Wayland), the protected-app guard cannot yet be enforced: a PipeWire screencast
+  stream cannot exclude windows, so a password manager or system password prompt that is
+  visible may appear in pictures. The app hides its overlay around each capture instead,
+  which limits but does not eliminate the risk. This gap is accepted for v1.
 
 ## Reporting a vulnerability
 
 Please do not open a public issue for a security problem. Use GitHub's private vulnerability
 reporting on this repository ("Security" tab, "Report a vulnerability"). Include steps to
-reproduce and the macOS version. You should get a reply within a week.
+reproduce and the macOS or Linux version. You should get a reply within a week.
