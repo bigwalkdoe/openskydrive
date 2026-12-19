@@ -51,15 +51,21 @@ jobs:
             libgtk-4-dev libgtk-layer-shell-dev libpipewire-0.3-dev libxkbcommon-dev libasound2-dev \
             pkg-config
       - name: Provide the gtk4-layer-shell pkg-config alias
-        # gtk4-layer-shell-sys probes gtk4-layer-shell-0; Ubuntu's package ships gtk4-layer-shell.pc.
+        # gtk4-layer-shell-sys probes gtk4-layer-shell-0; some distributions ship a
+        # differently named .pc file, so link the installed one to the expected name.
         run: |
           if pkg-config --exists gtk4-layer-shell-0; then
             echo "gtk4-layer-shell-0 already available."
-          else
-            dir="$(pkg-config --variable=pcfiledir gtk4-layer-shell)"
-            sudo ln -sf "${dir}/gtk4-layer-shell.pc" "${dir}/gtk4-layer-shell-0.pc"
-            echo "Linked ${dir}/gtk4-layer-shell-0.pc to gtk4-layer-shell.pc."
+            exit 0
           fi
+          pc="$(dpkg -L libgtk-layer-shell-dev | grep -E '/gtk4-layer-shell[^/]*\.pc$' | head -n 1)"
+          if [[ -z "${pc}" ]]; then
+            echo "No gtk4-layer-shell pkg-config file in libgtk-layer-shell-dev." >&2
+            dpkg -L libgtk-layer-shell-dev >&2
+            exit 1
+          fi
+          sudo ln -sf "${pc}" "$(dirname "${pc}")/gtk4-layer-shell-0.pc"
+          echo "Linked $(dirname "${pc}")/gtk4-layer-shell-0.pc -> ${pc}."
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - name: Format
