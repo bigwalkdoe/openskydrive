@@ -10,14 +10,14 @@ mod cursor_demo;
 mod doctor;
 #[cfg(target_os = "macos")]
 mod gate;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod key_store;
 #[cfg(target_os = "macos")]
 mod live;
 mod risk;
 #[cfg(target_os = "macos")]
 mod runner;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod session_log;
 #[cfg(target_os = "macos")]
 mod setup;
