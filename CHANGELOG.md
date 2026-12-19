@@ -18,8 +18,8 @@ the version and date.
 ### Fixed
 - Restore the RemoteDesktop portal session from its saved restore token instead of
   asking again on every start.
-- Keep PipeWire as a Linux-only dependency so macOS builds again, and add the
-  system packages/pkg-config alias needed by Linux CI.
+- Keep PipeWire as a Linux-only dependency so macOS builds again, and use the
+  GTK4 layer-shell package needed by Linux CI.
 - Make the workspace warning-free with `-D warnings`, including clippy lints.
 
 ## [0.1.0] - 2026-12-19

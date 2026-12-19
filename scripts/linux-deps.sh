@@ -3,11 +3,10 @@
 #
 # Fedora:  sudo dnf install gtk4-devel gtk4-layer-shell-devel libxkbcommon-devel \
 #              alsa-lib-devel pkgconf-pkg-config
-# Debian/Ubuntu: sudo apt-get install libgtk-4-dev libgtk-layer-shell-dev \
-#              libxkbcommon-dev libasound2-dev pkg-config
+# Debian/Ubuntu: sudo apt-get install libgtk-4-dev libgtk4-layer-shell-dev \
+#              libpipewire-0.3-dev libxkbcommon-dev libasound2-dev pkg-config
 #
-# gtk4-layer-shell's pkg-config name is gtk4-layer-shell-0 on Fedora and
-# gtk4-layer-shell on Debian/Ubuntu; CI links the -0 name to the Ubuntu file.
+# Use libgtk4-layer-shell-dev, not libgtk-layer-shell-dev (the GTK3 library).
 set -euo pipefail
 
 if command -v dnf >/dev/null 2>&1; then
