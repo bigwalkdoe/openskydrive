@@ -23,6 +23,9 @@ mod setup;
 #[cfg(target_os = "macos")]
 mod status_item;
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -309,8 +312,15 @@ fn capture_once(path: &std::path::Path, max_width: u32) -> anyhow::Result<()> {
 
 #[cfg(not(target_os = "macos"))]
 fn main() -> anyhow::Result<()> {
-    let _ = Cli::parse();
-    anyhow::bail!("OpenSkyDrive only runs on macOS")
+    #[cfg(target_os = "linux")]
+    {
+        linux::run(Cli::parse())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = Cli::parse();
+        anyhow::bail!("OpenSkyDrive only runs on macOS")
+    }
 }
 
 #[cfg(test)]
