@@ -14,6 +14,8 @@ use std::io::BufRead;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod doctor;
+
 /// How long a multi-key row pauses between presses, as in a live session.
 const KEY_GAP: Duration = osd_input::KEY_GAP;
 
@@ -30,7 +32,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     };
     match command {
-        CliCommand::Doctor { .. } => unavailable("doctor"),
+        CliCommand::Doctor { .. } => doctor::report(),
         CliCommand::Inspect => unavailable("inspect"),
         CliCommand::Capture { path, max_width } => {
             let path = resolve(base, &path);

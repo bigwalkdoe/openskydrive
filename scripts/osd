@@ -1,14 +1,17 @@
 #!/bin/bash
-# Runs the bundled app as its own macOS app (so its own permissions apply) and waits for it.
+# Runs the bundled app as its own app and waits for it.
+#
+# On macOS it launches OpenSkyDrive.app with `open`; on Linux it runs the
+# bare binary directly.
 #
 # - Output is shown as it is produced.
 # - Standard input is passed on only for `run`, and only when it is not a terminal.
 # - Relative paths in the arguments are resolved against the directory you run this from.
 # - Ctrl-C or TERM stops the app, which releases held keys and buttons first.
-# - The environment is NOT passed on (macOS starts apps with a clean one), so an exported
-#   OPENAI_API_KEY is ignored here: store the key in the keychain instead. RUST_LOG is the
-#   one exception.
-# - The app's exit status is not passed through, because `open` does not report it.
+# - On macOS the environment is NOT passed on (macOS starts apps with a clean one), so an
+#   exported OPENAI_API_KEY is ignored here: store the key in the keychain instead. RUST_LOG
+#   is the one exception. On Linux the environment is passed through.
+# - The app's exit status is not passed through on macOS, because `open` does not report it.
 #
 # Usage: scripts/osd doctor --request
 #        scripts/osd start
@@ -16,8 +19,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-app="$root/target/OpenSkyDrive.app"
-[ -x "$app/Contents/MacOS/openskydrive" ] || { echo "Run scripts/bundle.sh first." >&2; exit 1; }
+platform="$(uname -s)"
 
 work="$(mktemp -d)"
 : > "$work/out"; : > "$work/err"
@@ -51,16 +53,35 @@ trap 'stop_app; exit 130' INT TERM
 # Closing the terminal must not leave the app listening and in control.
 trap 'stop_app; exit 129' HUP
 
-environment=()
-if [ -n "${RUST_LOG:-}" ]; then
-    environment=(--env "RUST_LOG=$RUST_LOG")
-fi
+if [ "$platform" = Darwin ]; then
+    # --- macOS ---------------------------------------------------------------
+    app="$root/target/OpenSkyDrive.app"
+    [ -x "$app/Contents/MacOS/openskydrive" ] || { echo "Run scripts/bundle.sh first." >&2; exit 1; }
 
-# In the background, so the traps above run as soon as a signal arrives.
-open -n -W -a "$app" --stdin "$input" --stdout "$work/out" --stderr "$work/err" \
-    ${environment[@]+"${environment[@]}"} \
-    --args --working-dir "$PWD" --launch-id "$launch_id" "$@" 2> "$work/open_err" &
-wait $! || true
-# `open` complains when the app has already exited before it starts waiting; that is normal
-# for the quick subcommands.
-grep -v 'Unable to block on application' "$work/open_err" >&2 || true
+    environment=()
+    if [ -n "${RUST_LOG:-}" ]; then
+        environment=(--env "RUST_LOG=$RUST_LOG")
+    fi
+
+    # In the background, so the traps above run as soon as a signal arrives.
+    open -n -W -a "$app" --stdin "$input" --stdout "$work/out" --stderr "$work/err" \
+        ${environment[@]+"${environment[@]}"} \
+        --args --working-dir "$PWD" --launch-id "$launch_id" "$@" 2> "$work/open_err" &
+    wait $! || true
+    # `open` complains when the app has already exited before it starts waiting; that is normal
+    # for the quick subcommands.
+    grep -v 'Unable to block on application' "$work/open_err" >&2 || true
+else
+    # --- Linux ---------------------------------------------------------------
+    binary="$root/target/debug/openskydrive"
+    [ -x "$binary" ] || { echo "Run 'cargo build -p openskydrive' first." >&2; exit 1; }
+
+    environment=()
+    if [ -n "${RUST_LOG:-}" ]; then
+        environment+=("RUST_LOG=$RUST_LOG")
+    fi
+
+    "${environment[@]+"${environment[@]}"}" "$binary" --working-dir "$PWD" --launch-id "$launch_id" "$@" \
+        > "$work/out" 2> "$work/err" &
+    wait $! || true
+fi
