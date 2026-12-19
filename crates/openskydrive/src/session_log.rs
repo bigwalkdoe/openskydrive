@@ -1,8 +1,9 @@
-//! A plain-text record of each live session, kept on this Mac.
+//! A plain-text record of each live session, kept on this machine.
 //!
-//! One file per session under `~/Library/Logs/OpenSkyDrive`. It holds what was said, which
-//! commands ran and how each batch ended, so a session can be understood afterwards. Text the
-//! model typed is recorded only as a length, and pictures and audio are never written.
+//! One file per session. On macOS it lives under `~/Library/Logs/OpenSkyDrive`; on Linux under
+//! `$XDG_STATE_HOME/openskydrive` (or `~/.local/state/openskydrive`). It holds what was said,
+//! which commands ran and how each batch ended, so a session can be understood afterwards. Text
+//! the model typed is recorded only as a length, and pictures and audio are never written.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -25,12 +26,25 @@ struct SessionLog {
 }
 
 /// The folder session files live in, or `None` when the home folder is unknown.
+///
+/// On macOS this is `~/Library/Logs/OpenSkyDrive`; on Linux it is
+/// `$XDG_STATE_HOME/openskydrive` (or `~/.local/state/openskydrive`).
+#[cfg(target_os = "macos")]
 pub fn directory() -> Option<PathBuf> {
     directory_in(std::env::var_os("HOME").as_deref())
 }
 
+#[cfg(target_os = "macos")]
 fn directory_in(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     home.map(Path::new).filter(|home| home.is_absolute()).map(|home| home.join("Library/Logs/OpenSkyDrive"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn directory() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")));
+    base.map(|base| base.join("openskydrive"))
 }
 
 /// Starts this session's file and removes the oldest files beyond the limit. Returns the
@@ -293,6 +307,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn empty_or_relative_home_never_returns_a_log_directory() {
         use std::ffi::OsStr;
@@ -304,5 +319,25 @@ mod tests {
             directory_in(Some(OsStr::new("/Users/example"))),
             Some(PathBuf::from("/Users/example/Library/Logs/OpenSkyDrive"))
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xdg_state_home_gives_the_openskydrive_directory() {
+        let expected = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")).unwrap()
+        });
+        assert_eq!(directory().unwrap(), expected.join("openskydrive"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_xdg_state_home_falls_back_to_local_state() {
+        let home = std::env::var_os("HOME").unwrap();
+        let expected = PathBuf::from(&home).join(".local/state/openskydrive");
+        unsafe {
+            std::env::remove_var("XDG_STATE_HOME");
+        }
+        assert_eq!(directory().unwrap(), expected);
     }
 }
