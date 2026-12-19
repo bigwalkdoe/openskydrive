@@ -151,6 +151,8 @@ pub enum EngineEvent {
         /// Its arguments, a JSON text as the model wrote it.
         arguments: String,
     },
+    /// The tokens a reply used, just before its [`EngineEvent::ResponseDone`].
+    Usage(protocol::Usage),
 }
 
 /// Why a session ended abnormally.
