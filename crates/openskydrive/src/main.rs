@@ -220,6 +220,30 @@ struct RunOptions {
     /// Write a PNG of the overlay to this path after the last command.
     #[arg(long)]
     snapshot: Option<std::path::PathBuf>,
+    /// On Linux, which backend carries out the input: the RemoteDesktop portal (default, no
+    /// setup needed) or `/dev/uinput`, which needs `scripts/setup-uinput.sh`. Ignored on macOS.
+    #[arg(long, default_value_t = InputBackend::Portal)]
+    input_backend: InputBackend,
+}
+
+/// On Linux: which backend carries out `run` input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+enum InputBackend {
+    /// The xdg-desktop-portal RemoteDesktop interface. Needs no setup.
+    #[default]
+    Portal,
+    /// A virtual keyboard and pointer in `/dev/uinput`. Needs `scripts/setup-uinput.sh`.
+    #[value(name = "uinput")]
+    Uinput,
+}
+
+impl std::fmt::Display for InputBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InputBackend::Portal => f.write_str("portal"),
+            InputBackend::Uinput => f.write_str("uinput"),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
