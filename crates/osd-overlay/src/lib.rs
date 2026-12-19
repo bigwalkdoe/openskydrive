@@ -23,6 +23,9 @@ pub use scene::{Scene, SceneChange, ShapeKey};
 #[cfg(target_os = "macos")]
 pub use handle::{OverlayHandle, install};
 
+#[cfg(target_os = "linux")]
+pub use linux::{OverlayHandle, install};
+
 #[cfg(target_os = "macos")]
 mod handle {
     use crate::cursor::Mood;
