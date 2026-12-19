@@ -16,6 +16,7 @@ mod key_store;
 mod live;
 #[cfg(target_os = "linux")]
 mod live_linux;
+mod risk;
 #[cfg(target_os = "macos")]
 mod runner;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -24,6 +25,8 @@ mod session_log;
 mod setup;
 #[cfg(target_os = "macos")]
 mod status_item;
+mod task_words;
+mod toolbox;
 mod waiting;
 
 #[cfg(target_os = "linux")]
@@ -210,6 +213,11 @@ struct StartOptions {
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
     #[arg(long)]
     no_echo_cancellation: bool,
+    /// A JSON file naming MCP servers to start, such as a Playwright browser, and which of
+    /// their tools the model may use (its full path). Off unless given; see
+    /// `examples/mcp-playwright.json` in the repository.
+    #[arg(long)]
+    mcp_config: Option<std::path::PathBuf>,
     /// Exit once the model finishes a reply without asking to act.
     #[arg(long)]
     exit_when_idle: bool,
