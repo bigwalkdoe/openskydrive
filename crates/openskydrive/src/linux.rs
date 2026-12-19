@@ -4,6 +4,7 @@
 //! and the app shell (5). Until then each subcommand reports that it is not
 //! available yet, naming what it would do, so a missing backend is never silent.
 
+use crate::live_linux;
 use crate::{Cli, CliCommand, InputBackend, resolve};
 use anyhow::Context;
 use osd_command::{Command, Modifiers, MouseButton, parse_line};
@@ -50,7 +51,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
             ));
             Ok(())
         }
-        CliCommand::Start(_) => unavailable("start"),
+        CliCommand::Start(options) => live_linux::run(options),
         CliCommand::Setup => unavailable("setup"),
         CliCommand::FailureDialog { .. } => unavailable("failure-dialog"),
         CliCommand::Open(_) => unavailable("open"),

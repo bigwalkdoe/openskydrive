@@ -8,6 +8,7 @@
 //! goes up. Each batch of commands belongs to the turn in which it began, and work from an
 //! earlier turn is never executed.
 
+#[cfg(target_os = "macos")]
 mod wake_listener;
 
 use crate::StartOptions;
