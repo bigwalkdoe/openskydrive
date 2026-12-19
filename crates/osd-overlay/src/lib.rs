@@ -13,6 +13,8 @@ mod scene;
 mod confirm;
 #[cfg(target_os = "macos")]
 mod cursor_layer;
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod window;
 

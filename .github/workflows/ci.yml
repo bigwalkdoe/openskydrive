@@ -34,3 +34,27 @@ jobs:
         run: cargo test --workspace --locked
       - name: Build the app bundle
         run: scripts/bundle.sh release
+
+  check-linux:
+    name: Linux build, lint, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install system libraries
+        # gtk4-layer-shell's pkg-config name differs per distribution; this job pins
+        # the Ubuntu name it was tested with.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev libgtk-layer-shell-dev libxkbcommon-dev libasound2-dev \
+            pkg-config
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked
+      - name: Test
+        run: cargo test --workspace --locked
