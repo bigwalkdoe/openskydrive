@@ -2,13 +2,13 @@
 
 #[cfg(target_os = "macos")]
 mod audio_check;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod batch;
 #[cfg(target_os = "macos")]
 mod cursor_demo;
 #[cfg(target_os = "macos")]
 mod doctor;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod gate;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod key_store;
@@ -16,6 +16,8 @@ mod key_store;
 mod live;
 #[cfg(target_os = "macos")]
 mod reply_setting;
+#[cfg(target_os = "linux")]
+mod live_linux;
 mod risk;
 #[cfg(target_os = "macos")]
 mod runner;
@@ -234,6 +236,10 @@ struct StartOptions {
     /// Seconds to keep the overlay on screen before exiting with --exit-when-idle.
     #[arg(long, default_value_t = 2.0, value_parser = parse_seconds)]
     linger: f64,
+    /// On Linux, which backend carries out the input: the RemoteDesktop portal (default, no
+    /// setup needed) or `/dev/uinput`, which needs the uinput setup. Ignored on macOS.
+    #[arg(long, default_value_t = InputBackend::Portal)]
+    input_backend: InputBackend,
 }
 
 /// Options for the `run` subcommand.

@@ -144,7 +144,7 @@ open Safari
 
 Point at a button whose box is 400,300 to 520,340:
 rect 396,296,524,344 orange width 3 id tip
-label 400,280 orange id tiplabel : Click here{example}"#, 
+label 400,280 orange id tiplabel : Click here{example}"#,
         platform = if cfg!(target_os = "linux") { "computer" } else { "Mac" },
         hotkeys = if cfg!(target_os = "linux") {
             "app_switcher, show_desktop, screenshot (names match your desktop; check its shortcuts)"
