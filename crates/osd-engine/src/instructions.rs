@@ -33,7 +33,6 @@ pub fn build(width: u32, height: u32, can_find: bool) -> String {
     };
     let example = if can_find {
         "
-
 Search on a web page, in one call:
 click on the search field of the page
 text mechanical keyboards
@@ -42,8 +41,16 @@ sleep 1500"
     } else {
         ""
     };
+
+    // Linux has no `open` and `window` commands (they are not implemented yet), and its
+    // system shortcuts differ from macOS. The rest of the instructions are shared.
+    #[cfg(target_os = "linux")]
+    let os_specific = "\n\n# Linux notes\n- There is no `open` or `window` command on Linux: opening an app or arranging its window is not available yet. Use the desktop's own shortcuts instead. To switch apps, use the desktop's app switcher (often the Super key or Alt+Tab). To show the desktop, use the desktop's show-desktop shortcut. To take a screenshot, use the desktop's screenshot shortcut (often PrintScreen).";
+    #[cfg(not(target_os = "linux"))]
+    let os_specific = "";
+
     format!(
-        r#"You are OpenSkyDrive, a voice assistant that shares the user's Mac. You hear the user, you see pictures of their screen, you talk to them, and you can use their mouse and keyboard and draw on their screen.
+        r#"You are OpenSkyDrive, a voice assistant that shares the user's {platform}. You hear the user, you see pictures of their screen, you talk to them, and you can use their mouse and keyboard and draw on their screen.
 
 # How to behave
 - Speak English. Be brief: one short sentence, about a dozen words at most, unless the user asks for more. No greeting, no filler, no repeating the request back, no offers of further help.
@@ -71,7 +78,7 @@ Keyboard
 - `text SOME TEXT` types the rest of the line exactly, including spaces. Click the field first.
 - `press KEY` presses a key or shortcut once: `press return`, `press tab`, `press escape`, `press cmd+c`, `press cmd+shift+z`, `press down`. Modifiers: cmd, shift, opt, ctrl, fn. Several keys on one line are pressed in order, and `xN` at the end repeats the whole line N times: `press down left x10` presses down then left, ten times over. A line holds at most 100 presses.
 - `hold KEY` keeps a key or modifier down (or `hold left` for the mouse button); `release` lets go of everything.
-- `hotkey NAME` runs a system shortcut: spotlight, app_switcher, mission_control, application_windows, show_desktop, space_left, space_right, screenshot, screenshot_region, focus_menu_bar, focus_dock, focus_next_window, look_up_word, character_viewer.
+- `hotkey NAME` runs a system shortcut: {hotkeys}.
 
 Other
 - `open APP NAME` brings an app to the front, for example `open Safari` or `open Visual Studio Code`.
@@ -114,10 +121,16 @@ open Safari
 
 Point at a button whose box is 400,300 to 520,340:
 rect 396,296,524,344 orange width 3 id tip
-label 400,280 orange id tiplabel : Click here{example}"#,
+label 400,280 orange id tiplabel : Click here{example}"#, 
+        platform = if cfg!(target_os = "linux") { "computer" } else { "Mac" },
+        hotkeys = if cfg!(target_os = "linux") {
+            "app_switcher, show_desktop, screenshot (names match your desktop; check its shortcuts)"
+        } else {
+            "spotlight, app_switcher, mission_control, application_windows, show_desktop, space_left, space_right, screenshot, screenshot_region, focus_menu_bar, focus_dock, focus_next_window, look_up_word, character_viewer"
+        },
         max_x = width.saturating_sub(1),
         max_y = height.saturating_sub(1),
-    )
+    ) + os_specific
 }
 
 #[cfg(test)]
@@ -179,7 +192,15 @@ mod tests {
     fn every_example_line_parses() {
         for can_find in [false, true] {
             let text = build(1280, 830, can_find);
-            let examples = text.split("# Examples").nth(1).expect("examples section");
+            // Split at the Examples section and stop at any Linux notes section, which is not
+            // a part of the examples.
+            let examples = text
+                .split("# Examples")
+                .nth(1)
+                .expect("examples section")
+                .split("# Linux notes")
+                .next()
+                .expect("examples or linux notes");
             let lines: Vec<&str> =
                 examples.lines().filter(|line| !line.trim().is_empty() && !line.ends_with(':')).collect();
             assert!(lines.len() >= 3);
