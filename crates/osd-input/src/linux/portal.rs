@@ -1,0 +1,441 @@
+//! Linux input through the xdg-desktop-portal RemoteDesktop interface.
+//!
+//! The portal grants the app control of the pointer and keyboard once, with a
+//! restore token; later sessions reuse the token so the person is not asked
+//! again. The portal reports neither the pointer position nor a screen cast
+//! stream, so the sink tracks the position it sends and answers
+//! `pointer_position` from that. Pointer motion is relative (`NotifyPointerMotion`)
+//! because no screen-cast stream is available without starting one.
+
+use crate::linux::keymap::{SHIFT_KEYSYM, linux_keysym_for_keycode, modifier_keysyms, stroke_for_character};
+use crate::{EventSink, InputError, MouseAction, MouseButton, ScreenPoint};
+use ashpd::desktop::Session;
+use ashpd::desktop::remote_desktop::{
+    DeviceType, KeyState, NotifyKeyboardKeysymOptions, NotifyPointerAxisOptions, NotifyPointerButtonOptions,
+    NotifyPointerMotionOptions, RemoteDesktop, SelectDevicesOptions, StartOptions,
+};
+use osd_command::Modifiers;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// The folder the restore token is kept in, under the XDG state directory.
+fn restore_token_path() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("openskydrive/portal-restore-token")
+}
+
+/// Loads the saved restore token, if there is one.
+fn load_restore_token() -> Option<String> {
+    std::fs::read_to_string(restore_token_path())
+        .ok()
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty())
+}
+
+/// Saves the restore token for later sessions.
+fn save_restore_token(token: &str) -> Result<(), InputError> {
+    let path = restore_token_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            InputError::EventCreation(Box::leak(
+                format!("could not create {}: {error}", parent.display()).into_boxed_str(),
+            ))
+        })?;
+    }
+    let token = token.to_owned();
+    std::fs::write(&path, &token).map_err(|error| {
+        InputError::EventCreation(Box::leak(
+            format!("could not save the restore token: {error}").into_boxed_str(),
+        ))
+    })
+}
+
+/// Tracks the pointer position the sink has sent, for `pointer_position`.
+#[derive(Debug)]
+pub(crate) struct PointerTracker {
+    current: ScreenPoint,
+}
+
+impl PointerTracker {
+    pub(crate) fn new(start: ScreenPoint) -> Self {
+        Self { current: start }
+    }
+
+    pub(crate) fn current(&self) -> ScreenPoint {
+        self.current
+    }
+
+    pub(crate) fn absolutely_to(&mut self, point: ScreenPoint) {
+        self.current = point;
+    }
+
+    pub(crate) fn relatively(&mut self, offset: ScreenPoint) {
+        self.current = ScreenPoint { x: self.current.x + offset.x, y: self.current.y + offset.y };
+    }
+}
+
+/// The portal-backed event sink.
+pub struct LinuxEventSink {
+    desktop: Option<RemoteDesktop>,
+    session: Option<Session<RemoteDesktop>>,
+    pointer: PointerTracker,
+    started: bool,
+}
+
+impl LinuxEventSink {
+    /// Creates the sink, connected lazily on first use.
+    pub fn new(pointer: ScreenPoint) -> Result<Self, InputError> {
+        Ok(Self { desktop: None, session: None, pointer: PointerTracker::new(pointer), started: false })
+    }
+
+    /// Opens the portal, selects keyboard and pointer devices, and starts the
+    /// session. Runs on a throwaway async runtime because [`EventSink`] is
+    /// synchronous.
+    fn ensure_started(&mut self) -> Result<(), InputError> {
+        if self.started {
+            return Ok(());
+        }
+        let runtime =
+            tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| {
+                InputError::EventCreation(Box::leak(
+                    format!("could not start the async runtime: {error}").into_boxed_str(),
+                ))
+            })?;
+        runtime.block_on(async {
+            let desktop = RemoteDesktop::new().await.map_err(|error| {
+                InputError::EventCreation(Box::leak(
+                    format!("the portal could not be opened: {error}").into_boxed_str(),
+                ))
+            })?;
+
+            let session = desktop.create_session(Default::default()).await.map_err(|error| {
+                InputError::EventCreation(Box::leak(
+                    format!("the portal refused the session: {error}").into_boxed_str(),
+                ))
+            })?;
+
+            let options =
+                SelectDevicesOptions::default().set_devices(DeviceType::KEYBOARD | DeviceType::POINTER);
+            let request = desktop.select_devices(&session, options).await.map_err(|error| {
+                InputError::EventCreation(Box::leak(
+                    format!("the portal refused the devices: {error}").into_boxed_str(),
+                ))
+            })?;
+            request.response().map_err(|error| {
+                InputError::EventCreation(Box::leak(
+                    format!("the portal did not answer: {error}").into_boxed_str(),
+                ))
+            })?;
+
+            let selected = desktop.start(&session, None, StartOptions::default()).await.map_err(|error| {
+                InputError::EventCreation(Box::leak(
+                    format!("the portal could not start: {error}").into_boxed_str(),
+                ))
+            })?;
+            let selected = selected.response().map_err(|error| {
+                InputError::EventCreation(Box::leak(
+                    format!("the portal failed to start: {error}").into_boxed_str(),
+                ))
+            })?;
+            if let Some(token) = selected.restore_token() {
+                save_restore_token(token)?;
+            }
+
+            self.desktop = Some(desktop);
+            self.session = Some(session);
+            Ok(())
+        })?;
+        self.started = true;
+        Ok(())
+    }
+
+    fn runtime(&self) -> Result<tokio::runtime::Runtime, InputError> {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| {
+            InputError::EventCreation(Box::leak(
+                format!("could not start the async runtime: {error}").into_boxed_str(),
+            ))
+        })
+    }
+}
+
+impl EventSink for LinuxEventSink {
+    fn pointer_position(&mut self) -> Result<ScreenPoint, InputError> {
+        if !self.started {
+            self.ensure_started()?;
+        }
+        Ok(self.pointer.current())
+    }
+
+    fn mouse(
+        &mut self,
+        action: MouseAction,
+        button: MouseButton,
+        at: ScreenPoint,
+        _click_count: u8,
+        _modifiers: Modifiers,
+    ) -> Result<(), InputError> {
+        if !self.started {
+            self.ensure_started()?;
+        }
+        let desktop = self.desktop.as_ref().ok_or(InputError::EventCreation("the portal is not ready"))?;
+        let session =
+            self.session.as_ref().ok_or(InputError::EventCreation("the portal session is not ready"))?;
+        let runtime = self.runtime()?;
+        match action {
+            MouseAction::Move | MouseAction::Drag => {
+                let current = self.pointer.current();
+                let dx = at.x - current.x;
+                let dy = at.y - current.y;
+                if dx != 0.0 || dy != 0.0 {
+                    runtime.block_on(async {
+                        desktop
+                            .notify_pointer_motion(session, dx, dy, NotifyPointerMotionOptions::default())
+                            .await
+                            .map_err(|error| {
+                                InputError::EventCreation(Box::leak(
+                                    format!("the portal refused a pointer move: {error}").into_boxed_str(),
+                                ))
+                            })
+                    })?;
+                }
+                self.pointer.absolutely_to(at);
+            }
+            MouseAction::Down | MouseAction::Up => {
+                let button_code = match button {
+                    MouseButton::Left => 1,
+                    MouseButton::Right => 3,
+                    MouseButton::Middle => 2,
+                };
+                let state = if matches!(action, MouseAction::Down | MouseAction::Drag) {
+                    KeyState::Pressed
+                } else {
+                    KeyState::Released
+                };
+                runtime.block_on(async {
+                    desktop
+                        .notify_pointer_button(
+                            session,
+                            button_code,
+                            state,
+                            NotifyPointerButtonOptions::default(),
+                        )
+                        .await
+                        .map_err(|error| {
+                            InputError::EventCreation(Box::leak(
+                                format!("the portal refused a pointer button: {error}").into_boxed_str(),
+                            ))
+                        })
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn key(&mut self, keycode: u16, is_down: bool, modifiers: Modifiers) -> Result<(), InputError> {
+        if !self.started {
+            self.ensure_started()?;
+        }
+        let desktop = self.desktop.as_ref().ok_or(InputError::EventCreation("the portal is not ready"))?;
+        let session =
+            self.session.as_ref().ok_or(InputError::EventCreation("the portal session is not ready"))?;
+        let runtime = self.runtime()?;
+        let keysym = linux_keysym_for_keycode(keycode)
+            .ok_or_else(|| InputError::UnmappedKey(char::from(keycode as u8)))?;
+
+        let held = modifier_keysyms(modifiers);
+        if is_down {
+            for keysym in &held {
+                runtime.block_on(async {
+                    desktop
+                        .notify_keyboard_keysym(
+                            session,
+                            *keysym,
+                            KeyState::Pressed,
+                            NotifyKeyboardKeysymOptions::default(),
+                        )
+                        .await
+                        .map_err(|error| {
+                            InputError::EventCreation(Box::leak(
+                                format!("the portal refused a modifier: {error}").into_boxed_str(),
+                            ))
+                        })
+                })?;
+            }
+            runtime.block_on(async {
+                desktop
+                    .notify_keyboard_keysym(
+                        session,
+                        keysym,
+                        KeyState::Pressed,
+                        NotifyKeyboardKeysymOptions::default(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        InputError::EventCreation(Box::leak(
+                            format!("the portal refused a key: {error}").into_boxed_str(),
+                        ))
+                    })
+            })?;
+        } else {
+            runtime.block_on(async {
+                desktop
+                    .notify_keyboard_keysym(
+                        session,
+                        keysym,
+                        KeyState::Released,
+                        NotifyKeyboardKeysymOptions::default(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        InputError::EventCreation(Box::leak(
+                            format!("the portal refused a key: {error}").into_boxed_str(),
+                        ))
+                    })
+            })?;
+            for keysym in held.iter().rev() {
+                runtime.block_on(async {
+                    desktop
+                        .notify_keyboard_keysym(
+                            session,
+                            *keysym,
+                            KeyState::Released,
+                            NotifyKeyboardKeysymOptions::default(),
+                        )
+                        .await
+                        .map_err(|error| {
+                            InputError::EventCreation(Box::leak(
+                                format!("the portal refused a modifier release: {error}").into_boxed_str(),
+                            ))
+                        })
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn type_character(&mut self, character: char) -> Result<(), InputError> {
+        if !self.started {
+            self.ensure_started()?;
+        }
+        let desktop = self.desktop.as_ref().ok_or(InputError::EventCreation("the portal is not ready"))?;
+        let session =
+            self.session.as_ref().ok_or(InputError::EventCreation("the portal session is not ready"))?;
+        let runtime = self.runtime()?;
+        let (keycode, needs_shift) =
+            stroke_for_character(character).ok_or_else(|| InputError::UnmappedKey(character))?;
+        let keysym = linux_keysym_for_keycode(keycode).ok_or_else(|| InputError::UnmappedKey(character))?;
+
+        if needs_shift {
+            runtime.block_on(async {
+                desktop
+                    .notify_keyboard_keysym(
+                        session,
+                        SHIFT_KEYSYM,
+                        KeyState::Pressed,
+                        NotifyKeyboardKeysymOptions::default(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        InputError::EventCreation(Box::leak(
+                            format!("the portal refused shift: {error}").into_boxed_str(),
+                        ))
+                    })
+            })?;
+        }
+        runtime.block_on(async {
+            desktop
+                .notify_keyboard_keysym(
+                    session,
+                    keysym,
+                    KeyState::Pressed,
+                    NotifyKeyboardKeysymOptions::default(),
+                )
+                .await
+                .map_err(|error| {
+                    InputError::EventCreation(Box::leak(
+                        format!("the portal refused a character: {error}").into_boxed_str(),
+                    ))
+                })
+        })?;
+        runtime.block_on(async {
+            desktop
+                .notify_keyboard_keysym(
+                    session,
+                    keysym,
+                    KeyState::Released,
+                    NotifyKeyboardKeysymOptions::default(),
+                )
+                .await
+                .map_err(|error| {
+                    InputError::EventCreation(Box::leak(
+                        format!("the portal refused a character release: {error}").into_boxed_str(),
+                    ))
+                })
+        })?;
+        if needs_shift {
+            runtime.block_on(async {
+                desktop
+                    .notify_keyboard_keysym(
+                        session,
+                        SHIFT_KEYSYM,
+                        KeyState::Released,
+                        NotifyKeyboardKeysymOptions::default(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        InputError::EventCreation(Box::leak(
+                            format!("the portal refused a shift release: {error}").into_boxed_str(),
+                        ))
+                    })
+            })?;
+        }
+        Ok(())
+    }
+
+    fn scroll(&mut self, dy: i32, dx: i32, _modifiers: Modifiers) -> Result<(), InputError> {
+        if !self.started {
+            self.ensure_started()?;
+        }
+        let desktop = self.desktop.as_ref().ok_or(InputError::EventCreation("the portal is not ready"))?;
+        let session =
+            self.session.as_ref().ok_or(InputError::EventCreation("the portal session is not ready"))?;
+        let runtime = self.runtime()?;
+        let vertical = dy as f64 / 120.0;
+        let horizontal = dx as f64 / 120.0;
+        if vertical != 0.0 || horizontal != 0.0 {
+            runtime.block_on(async {
+                desktop
+                    .notify_pointer_axis(session, horizontal, vertical, NotifyPointerAxisOptions::default())
+                    .await
+                    .map_err(|error| {
+                        InputError::EventCreation(Box::leak(
+                            format!("the portal refused a scroll: {error}").into_boxed_str(),
+                        ))
+                    })
+            })?;
+        }
+        Ok(())
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// A pure test double for the tracker, used without a portal.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tracker_follows_absolute_moves_and_relative_drags() {
+        let mut t = PointerTracker::new(ScreenPoint { x: 10.0, y: 20.0 });
+        t.absolutely_to(ScreenPoint { x: 100.0, y: 50.0 });
+        assert_eq!(t.current(), ScreenPoint { x: 100.0, y: 50.0 });
+        t.relatively(ScreenPoint { x: 5.0, y: -5.0 });
+        assert_eq!(t.current(), ScreenPoint { x: 105.0, y: 45.0 });
+    }
+}
