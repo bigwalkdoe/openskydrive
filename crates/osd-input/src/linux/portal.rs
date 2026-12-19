@@ -72,6 +72,7 @@ impl PointerTracker {
         self.current = point;
     }
 
+    #[cfg(test)]
     pub(crate) fn relatively(&mut self, offset: ScreenPoint) {
         self.current = ScreenPoint { x: self.current.x + offset.x, y: self.current.y + offset.y };
     }
@@ -117,8 +118,9 @@ impl LinuxEventSink {
                 ))
             })?;
 
-            let options =
-                SelectDevicesOptions::default().set_devices(DeviceType::KEYBOARD | DeviceType::POINTER);
+            let options = SelectDevicesOptions::default()
+                .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
+                .set_restore_token(load_restore_token().as_deref());
             let request = desktop.select_devices(&session, options).await.map_err(|error| {
                 InputError::EventCreation(Box::leak(
                     format!("the portal refused the devices: {error}").into_boxed_str(),
@@ -325,8 +327,8 @@ impl EventSink for LinuxEventSink {
             self.session.as_ref().ok_or(InputError::EventCreation("the portal session is not ready"))?;
         let runtime = self.runtime()?;
         let (keycode, needs_shift) =
-            stroke_for_character(character).ok_or_else(|| InputError::UnmappedKey(character))?;
-        let keysym = linux_keysym_for_keycode(keycode).ok_or_else(|| InputError::UnmappedKey(character))?;
+            stroke_for_character(character).ok_or(InputError::UnmappedKey(character))?;
+        let keysym = linux_keysym_for_keycode(keycode).ok_or(InputError::UnmappedKey(character))?;
 
         if needs_shift {
             runtime.block_on(async {

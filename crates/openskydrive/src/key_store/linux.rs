@@ -1,23 +1,23 @@
-//! Linux key store: Secret Service API with a 0600 file fallback.
-//!
-//! Tries the Secret Service (org.freedesktop.secrets) first; when it is unavailable or the
-//! item is missing, falls back to a mode-0600 file under
-//! `$XDG_CONFIG_HOME/openskydrive/openai-api-key` (or
-//! `~/.config/openskydrive/openai-api-key`). The keychain service/account flags are ignored
-//! on Linux with a log line.
+//! Linux key store: reads the API key from the Secret Service (org.freedesktop.secrets)
+//! with a 0600 file fallback under `$XDG_CONFIG_HOME/openskydrive/openai-api-key` (or
+//! `~/.config/openskydrive/openai-api-key`). There is no built-in Linux writer yet: paste
+//! the key into the file or store it in Secret Service yourself. The service and account
+//! names are used as Secret Service attributes.
 
 use secret_service::EncryptionType;
 use secret_service::blocking::SecretService;
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::io::Write;
+#[cfg(test)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
 
-/// Keychain service of the app's own item (ignored on Linux, logged once).
+/// Secret Service attribute for the app's item (the macOS keychain service name).
 pub const SERVICE: &str = "dev.openskydrive.app";
-/// Keychain account of the app's own item (ignored on Linux, logged once).
+/// Secret Service attribute for the app's item (the macOS keychain account name).
 pub const ACCOUNT: &str = "openai-api-key";
 
 /// The attribute name under which the service is stored.
@@ -43,23 +43,6 @@ fn fallback_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(FILE_NAME))
 }
 
-/// Stores `key`, replacing an earlier one.
-///
-/// Tries the Secret Service first, then writes a 0600 file fallback so the key remains
-/// available even when the Secret Service is not running.
-///
-/// # Errors
-/// Returns an error when the file fallback cannot be written.
-pub fn store(key: &str) -> Result<(), String> {
-    // Try Secret Service first.
-    if let Err(error) = store_secret_service(key) {
-        tracing::warn!(%error, "the Secret Service could not store the API key; using the file fallback");
-    }
-
-    // Always write the file fallback so `load` can read it without the Secret Service.
-    store_file(key).map_err(|error| format!("could not write the API key: {error}"))
-}
-
 /// The stored key, or `None` when there is none or it cannot be read.
 pub fn load() -> Option<String> {
     // Try Secret Service first.
@@ -70,7 +53,7 @@ pub fn load() -> Option<String> {
     load_file().ok().flatten()
 }
 
-/// Attributes used to store and find the API key item.
+/// Attributes used to find the API key item.
 fn attributes() -> HashMap<&'static str, &'static str> {
     let mut map = HashMap::new();
     map.insert(ATTR_SERVICE, SERVICE);
@@ -81,16 +64,6 @@ fn attributes() -> HashMap<&'static str, &'static str> {
 /// Connects to the Secret Service, returning `None` when it is unavailable.
 fn secret_service() -> Option<SecretService<'static>> {
     SecretService::connect(EncryptionType::Dh).ok()
-}
-
-/// Stores `key` in the Secret Service, replacing an existing item with the same attributes.
-fn store_secret_service(key: &str) -> Result<(), String> {
-    let service = secret_service().ok_or_else(|| "the Secret Service is unavailable".to_owned())?;
-    let collection = service.get_default_collection().map_err(|error| error.to_string())?;
-    collection
-        .create_item("OpenSkyDrive API key", attributes(), key.as_bytes(), true, "text/plain")
-        .map(|_| ())
-        .map_err(|error| error.to_string())
 }
 
 /// Loads the key from the Secret Service.
@@ -109,29 +82,6 @@ fn load_secret_service() -> Option<String> {
         }
     }
     None
-}
-
-/// Ensures the config directory exists and returns its path.
-fn ensure_config_dir() -> Result<PathBuf, String> {
-    let dir = config_dir().ok_or_else(|| "the home folder is unknown".to_owned())?;
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    Ok(dir)
-}
-
-/// Writes `key` to a mode-0600 file under the config directory.
-fn store_file(key: &str) -> Result<(), String> {
-    let dir = ensure_config_dir()?;
-    let path = dir.join(FILE_NAME);
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|error| error.to_string())?;
-    use std::io::Write;
-    file.write_all(key.as_bytes()).map_err(|error| error.to_string())?;
-    Ok(())
 }
 
 /// Reads the key from the mode-0600 file, if it exists.
@@ -157,28 +107,36 @@ mod tests {
     #[test]
     fn fallback_path_uses_xdg_config_home() {
         let expected = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")).unwrap()
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")).expect("HOME is set")
         });
-        assert_eq!(fallback_path().unwrap(), expected.join("openskydrive/openai-api-key"));
+        assert_eq!(fallback_path().expect("config path"), expected.join("openskydrive/openai-api-key"));
     }
 
     #[test]
-    fn store_and_load_file_round_trip() {
+    fn load_file_reads_a_0600_key() {
         let dir = std::env::temp_dir().join(format!("osd-key-store-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
         // Override the fallback path by pointing HOME at the temp dir.
-        let home = std::env::var_os("HOME").unwrap();
+        let home = std::env::var_os("HOME").expect("HOME is set");
         unsafe {
             std::env::set_var("HOME", &dir);
         }
-        let path = fallback_path().unwrap();
+        let path = fallback_path().expect("config path");
+        std::fs::create_dir_all(path.parent().expect("config folder")).expect("create config folder");
 
-        assert!(load_file().unwrap().is_none(), "no key stored yet");
-        store_file("test-key-123").expect("store file key");
-        assert_eq!(load_file().unwrap(), Some("test-key-123".to_owned()));
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(load_file().expect("read empty key store").is_none(), "no key stored yet");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .expect("create key file");
+        file.write_all(b"test-key-123").expect("write key file");
+        assert_eq!(load_file().expect("read stored key"), Some("test-key-123".to_owned()));
+        assert_eq!(std::fs::metadata(&path).expect("key file metadata").permissions().mode() & 0o777, 0o600);
 
         unsafe {
             std::env::set_var("HOME", &home);

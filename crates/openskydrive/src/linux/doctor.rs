@@ -109,8 +109,13 @@ mod tests {
     fn fallback_path_uses_xdg_config_home() {
         let expected =
             std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| {
-                std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")).unwrap()
+                std::env::var_os("HOME")
+                    .map(|home| std::path::PathBuf::from(home).join(".config"))
+                    .expect("HOME is set")
             });
-        assert_eq!(key_store_fallback_path().unwrap(), expected.join("openskydrive/openai-api-key"));
+        assert_eq!(
+            key_store_fallback_path().expect("key store path"),
+            expected.join("openskydrive/openai-api-key")
+        );
     }
 }

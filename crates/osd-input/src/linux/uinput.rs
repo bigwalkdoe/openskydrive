@@ -30,9 +30,6 @@ impl PointerTracker {
     pub(crate) fn absolutely_to(&mut self, point: ScreenPoint) {
         self.current = point;
     }
-    pub(crate) fn relatively(&mut self, offset: ScreenPoint) {
-        self.current = ScreenPoint { x: self.current.x + offset.x, y: self.current.y + offset.y };
-    }
 }
 
 /// The uinput-backed event sink: a virtual keyboard and pointer in `/dev/uinput`.
@@ -228,8 +225,8 @@ impl EventSink for UinputEventSink {
 
     fn type_character(&mut self, character: char) -> Result<(), InputError> {
         let (keycode, needs_shift) =
-            stroke_for_character(character).ok_or_else(|| InputError::UnmappedKey(character))?;
-        let code = linux_event_code_for_keycode(keycode).ok_or_else(|| InputError::UnmappedKey(character))?;
+            stroke_for_character(character).ok_or(InputError::UnmappedKey(character))?;
+        let code = linux_event_code_for_keycode(keycode).ok_or(InputError::UnmappedKey(character))?;
 
         if needs_shift {
             UinputEventSink::emit(&mut self.keyboard, &[InputEvent::new(EventType::KEY.0, 42, 1)])?;

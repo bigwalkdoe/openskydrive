@@ -306,19 +306,21 @@ mod tests {
     #[test]
     fn xdg_state_home_gives_the_openskydrive_directory() {
         let expected = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")).unwrap()
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".local/state"))
+                .expect("HOME is set")
         });
-        assert_eq!(directory().unwrap(), expected.join("openskydrive"));
+        assert_eq!(directory().expect("state directory"), expected.join("openskydrive"));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn no_xdg_state_home_falls_back_to_local_state() {
-        let home = std::env::var_os("HOME").unwrap();
+        let home = std::env::var_os("HOME").expect("HOME is set");
         let expected = PathBuf::from(&home).join(".local/state/openskydrive");
         unsafe {
             std::env::remove_var("XDG_STATE_HOME");
         }
-        assert_eq!(directory().unwrap(), expected);
+        assert_eq!(directory().expect("state directory"), expected);
     }
 }

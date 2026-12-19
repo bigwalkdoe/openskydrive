@@ -7,7 +7,7 @@
 #              libxkbcommon-dev libasound2-dev pkg-config
 #
 # gtk4-layer-shell's pkg-config name is gtk4-layer-shell-0 on Fedora and
-# gtk4-layer-shell on Debian/Ubuntu; cargo build scripts must probe both.
+# gtk4-layer-shell on Debian/Ubuntu; CI links the -0 name to the Ubuntu file.
 set -euo pipefail
 
 if command -v dnf >/dev/null 2>&1; then

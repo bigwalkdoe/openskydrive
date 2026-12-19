@@ -43,13 +43,23 @@ jobs:
         with:
           persist-credentials: false
       - name: Install system libraries
-        # gtk4-layer-shell's pkg-config name differs per distribution; this job pins
-        # the Ubuntu name it was tested with.
+        # gtk4-layer-shell-sys probes gtk4-layer-shell-0; Ubuntu's package ships
+        # gtk4-layer-shell.pc, so a pkg-config alias is added below.
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libgtk-4-dev libgtk-layer-shell-dev libxkbcommon-dev libasound2-dev \
-            libpipewire-0.3-dev pkg-config
+            libgtk-4-dev libgtk-layer-shell-dev libpipewire-0.3-dev libxkbcommon-dev libasound2-dev \
+            pkg-config
+      - name: Provide the gtk4-layer-shell pkg-config alias
+        # gtk4-layer-shell-sys probes gtk4-layer-shell-0; Ubuntu's package ships gtk4-layer-shell.pc.
+        run: |
+          if pkg-config --exists gtk4-layer-shell-0; then
+            echo "gtk4-layer-shell-0 already available."
+          else
+            dir="$(pkg-config --variable=pcfiledir gtk4-layer-shell)"
+            sudo ln -sf "${dir}/gtk4-layer-shell.pc" "${dir}/gtk4-layer-shell-0.pc"
+            echo "Linked ${dir}/gtk4-layer-shell-0.pc to gtk4-layer-shell.pc."
+          fi
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - name: Format

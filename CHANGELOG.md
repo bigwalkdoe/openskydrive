@@ -9,6 +9,19 @@ the version and date.
 
 ## [Unreleased]
 
+### Added
+- Linux: ScreenCast capture, portal/uinput input, a GTK4 layer-shell overlay, the
+  Secret Service key store with a 0600 file fallback, the session log and the live
+  voice session (`start`).
+- `scripts/setup-uinput.sh` to grant access to `/dev/uinput` for the opt-in input backend.
+
+### Fixed
+- Restore the RemoteDesktop portal session from its saved restore token instead of
+  asking again on every start.
+- Keep PipeWire as a Linux-only dependency so macOS builds again, and add the
+  system packages/pkg-config alias needed by Linux CI.
+- Make the workspace warning-free with `-D warnings`, including clippy lints.
+
 ## [0.1.0] - 2026-12-19
 
 The first release: a voice assistant that shares your Mac. It sees the screen, talks with

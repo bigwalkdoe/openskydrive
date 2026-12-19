@@ -4,9 +4,12 @@
 //! keysyms and shortcuts go through this table too, so the executor needs no
 //! changes. The Fn key has no Linux equivalent here and is refused.
 
-use osd_command::{Key, Modifiers, NamedKey};
+use osd_command::Modifiers;
+#[cfg(test)]
+use osd_command::{Key, NamedKey};
 
 /// A Linux modifier key, as produced for the macOS modifier keycodes.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Modifier {
     /// The Super/Windows key, macOS Command.
@@ -171,6 +174,7 @@ const SHIFTED: &[(char, char)] = &[
 ];
 
 /// Keysyms that produce a printable character, in one table for lookups both ways.
+#[cfg(test)]
 const KEYSYM_TO_CHAR: &[(i32, char)] = &[
     (keysym::ascii('a'), 'a'),
     (keysym::ascii('s'), 's'),
@@ -252,6 +256,7 @@ fn plain_keycode(character: char) -> Option<u16> {
 }
 
 /// Returns the printable character a keysym produces, if it is in the table.
+#[cfg(test)]
 pub(crate) fn char_for_keysym(keysym: i32) -> Option<char> {
     KEYSYM_TO_CHAR.iter().find(|(code, _)| *code == keysym).map(|(_, ch)| *ch)
 }
@@ -260,6 +265,7 @@ pub(crate) fn char_for_keysym(keysym: i32) -> Option<char> {
 pub(crate) const SHIFT_KEYSYM: i32 = keysym::SHIFT_L;
 
 /// The Linux modifier a macOS modifier keycode produces.
+#[cfg(test)]
 pub(crate) fn modifier_for_keycode(keycode: u16) -> Option<Modifier> {
     match keycode {
         0x37 => Some(Modifier::Super),   // Command
@@ -290,11 +296,12 @@ pub(crate) fn stroke_for_character(character: char) -> Option<(u16, bool)> {
 }
 
 /// Turns a [`Key`] into its keysym, if it has one.
+#[cfg(test)]
 pub(crate) fn keysym_for_key(key: Key) -> Option<i32> {
     match key {
         Key::Char(character) => {
             let lower = character.to_ascii_lowercase();
-            plain_keycode(lower).and_then(|code| linux_keysym_for_keycode(code))
+            plain_keycode(lower).and_then(linux_keysym_for_keycode)
         }
         Key::Named(named) => {
             let keycode = match named {
@@ -312,14 +319,15 @@ pub(crate) fn keysym_for_key(key: Key) -> Option<i32> {
                 NamedKey::End => 0x77,
                 NamedKey::PageUp => 0x74,
                 NamedKey::PageDown => 0x79,
-                NamedKey::F(number) => FUNCTION_KEYCODE_FOR_F(number)?,
+                NamedKey::F(number) => function_keycode_for_f(number)?,
             };
             linux_keysym_for_keycode(keycode)
         }
     }
 }
 
-fn FUNCTION_KEYCODE_FOR_F(number: u8) -> Option<u16> {
+#[cfg(test)]
+fn function_keycode_for_f(number: u8) -> Option<u16> {
     const FUNCTION_KEYS: [u16; 20] = [
         0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F, 0x69, 0x6B, 0x71, 0x6A, 0x40,
         0x4F, 0x50, 0x5A,
@@ -329,6 +337,7 @@ fn FUNCTION_KEYCODE_FOR_F(number: u8) -> Option<u16> {
 
 /// The modifier parts of [`Modifiers`] as (Linux keycode, single-modifier set), in
 /// press order, with the Fn key dropped because it has no Linux equivalent.
+#[cfg(test)]
 pub(crate) fn modifier_parts(modifiers: Modifiers) -> Vec<(u16, Modifiers)> {
     let none = Modifiers::default();
     [
@@ -451,7 +460,7 @@ mod tests {
     #[test]
     fn printable_ascii_maps_through_the_keysym_table() {
         for (code, ch) in [(0x00u16, 'a'), (0x12, '1'), (0x31, ' '), (0x18, '='), (0x2B, ',')] {
-            assert_eq!(char_for_keysym(linux_keysym_for_keycode(code).unwrap()), Some(ch));
+            assert_eq!(char_for_keysym(linux_keysym_for_keycode(code).expect("mapped keycode")), Some(ch));
         }
     }
 

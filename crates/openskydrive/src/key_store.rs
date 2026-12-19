@@ -11,7 +11,9 @@ mod linux;
 mod macos;
 
 #[cfg(target_os = "linux")]
-pub use linux::{ACCOUNT, SERVICE, load, store};
+pub use linux::load;
+#[cfg(all(target_os = "linux", test))]
+pub use linux::{ACCOUNT, SERVICE};
 #[cfg(target_os = "macos")]
 pub use macos::{ACCOUNT, SERVICE, load, store};
 

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <b>Talk to your Mac. It sees your screen, answers out loud, moves the pointer, types, and draws on the screen to show you things.</b>
+  <b>Talk to your computer. It sees your screen, answers out loud, moves the pointer, types, and draws on the screen to show you things.</b>
 </p>
 
 <p align="center">
@@ -26,8 +26,9 @@
 
 ---
 
-OpenSkyDrive is an open-source voice assistant for macOS, written in Rust. There is no chat
-window and no wake word: you start it, you talk, and it works on the screen in front of you.
+OpenSkyDrive is an open-source voice assistant for macOS and Linux, written in Rust. There is
+no chat window: you start it, you talk, and it works on the screen in front of you. The wake
+word is available on macOS.
 
 > [!WARNING]
 > It is early and experimental, and it controls your **real** mouse and keyboard. Read
@@ -80,9 +81,9 @@ Real sessions, recorded on a Mac. The request is the line at the top or bottom o
 
 | | |
 |---|---|
-| 🎙️ **Listens and talks** | A live voice conversation, with echo cancellation so you can cut in while it is speaking. |
+| 🎙️ **Listens and talks** | A live voice conversation; on macOS, echo cancellation lets you cut in while it is speaking. |
 | 👀 **Sees your screen** | It gets a fresh picture after everything it does, when you start speaking, and when the screen changes by itself. |
-| 🖱️ **Uses the mouse and keyboard** | Clicks, drags, scrolls, types and presses shortcuts as real macOS events, one line at a time as the model thinks. |
+| 🖱️ **Uses the mouse and keyboard** | Clicks, drags, scrolls, types and presses shortcuts as real input events on macOS or Linux, one line at a time as the model thinks. |
 | ✏️ **Draws on the screen** | Circles, boxes, arrows and labels in a click-through overlay, to point at the thing instead of describing it. |
 | 🔎 **Zooms in** | Asks for an enlarged picture of small text and small targets before it clicks. |
 | ✋ **Stops when you say so** | Speak, press Escape twice, or just grab the mouse: it lets go of every key and button at once. |
@@ -122,6 +123,9 @@ it; `◉ OSD` in the menu bar stops or quits it, and pressing Escape twice stops
 > Releases are not yet notarised by Apple. The command above works as it is; an app
 > downloaded in a browser is blocked by macOS until you allow it under System Settings >
 > Privacy & Security. macOS also asks for the permissions again after each update.
+>
+> That command installs the upstream OpenSkyDrive release; this fork does not publish macOS
+> releases yet. To run this code on macOS, build from source below.
 
 ### Linux (Fedora 45 KDE Wayland)
 
@@ -131,8 +135,8 @@ GTK4/libxkbcommon/ALSA development packages (`scripts/linux-deps.sh` prints the 
 for voice sessions; sessions are billed to that key.
 
 ```bash
-git clone https://github.com/OpenSkyDrive/openskydrive.git
-cd openskydrive
+git clone https://github.com/bigwalkdoe/openeye.git
+cd openeye
 
 # 1. Install system packages.
 sudo dnf install $(scripts/linux-deps.sh | tail -1)
@@ -144,22 +148,23 @@ cargo build -p openskydrive
 ./scripts/osd doctor
 
 # 4. Store your OpenAI API key.
-#    The key goes into the Secret Service (org.freedesktop.secrets) if it is running,
-#    otherwise into a mode-0600 file under
-#    $XDG_CONFIG_HOME/openskydrive/openai-api-key (or
-#    ~/.config/openskydrive/openai-api-key). You are asked to type it; it is not shown.
-./scripts/osd setup   # not yet available on Linux; paste the key into the file directly,
-                      # or set OPENAI_API_KEY and run the binary directly.
+#    There is no `setup` dialog on Linux (./scripts/osd setup is macOS-only): put the key
+#    in the Secret Service (org.freedesktop.secrets) if it is running, or paste it into a
+#    mode-0600 file under $XDG_CONFIG_HOME/openskydrive/openai-api-key (or
+#    ~/.config/openskydrive/openai-api-key). You can also set OPENAI_API_KEY and run the
+#    binary directly.
 
-# 5. Talk to it (core loop only: capture, input overlay, key store, session log).
-#    The voice loop, app opening and the overlay are not yet available on Linux.
+# 5. Talk to it.
+./scripts/osd start
 ./scripts/osd doctor
 ./scripts/osd logs
 ```
 
-> The Linux port is a work in progress: the core loop (capture, input, key store, session
-> log, doctor) works, but the voice loop, app opening, overlay, and wake word are not yet
-> available. See the [roadmap](#roadmap) for what is left before Linux is feature-complete.
+> Linux supports the core loop (capture, input, key store, session log, doctor), the voice
+> session (`start`) and the drawing overlay. App opening, window commands, the wake word and
+> echo cancellation are still macOS-only. On Wayland the protected-app guard cannot be
+> enforced for a screencast stream; this is the accepted v1 gap. See the
+> [roadmap](#roadmap).
 
 ## Build from source
 
@@ -167,8 +172,8 @@ You also need the Xcode command line tools (`xcode-select --install`) and
 [Rust](https://rustup.rs). The full Xcode is not needed.
 
 ```bash
-git clone https://github.com/OpenSkyDrive/openskydrive.git
-cd openskydrive
+git clone https://github.com/bigwalkdoe/openeye.git
+cd openeye
 
 # 1. Build the app. macOS gives permissions to the app, not to your terminal.
 scripts/bundle.sh release
@@ -197,8 +202,8 @@ You need [Rust](https://rustup.rs) and the GTK4/libxkbcommon/ALSA development pa
 (`scripts/linux-deps.sh` prints the exact `dnf` or `apt-get` command).
 
 ```bash
-git clone https://github.com/OpenSkyDrive/openskydrive.git
-cd openskydrive
+git clone https://github.com/bigwalkdoe/openeye.git
+cd openeye
 
 # 1. Install system packages.
 sudo dnf install $(scripts/linux-deps.sh | tail -1)
@@ -213,13 +218,13 @@ cargo build -p openskydrive
 printf 'move 400,300\nrect 380,280,420,320 green\n' | ./scripts/osd run
 ```
 
-The voice loop (`start`), app opening, and the overlay are not yet available on Linux; see
-the [roadmap](#roadmap).
+The voice loop (`start`) and the drawing overlay work on Linux; app opening, window commands
+and the wake word are macOS-only. See the [roadmap](#roadmap).
 
 ## Using it
 
 ```bash
-scripts/osd start                               # talk to it (macOS only; voice loop not on Linux yet)
+scripts/osd start                               # talk to it (macOS and Linux)
 scripts/osd start --say "Open Safari"           # type the first request instead of saying it
 scripts/osd start --no-audio --say "Circle the Apple menu" --exit-when-idle
 
@@ -230,8 +235,10 @@ scripts/osd cursor-demo                         # the assistant's cursor in ever
 ```
 
 On Linux, `doctor` reports which backends are available (capture portal, input portal/uinput,
-overlay, key store, session log directory). `run`, `capture` and `logs` work; `start` (the
-voice loop), `audio-check`, `cursor-demo`, and `setup` are not yet available.
+overlay, key store, session log directory). `start`, `run`, `capture` and `logs` work;
+`audio-check`, `cursor-demo` and `setup` are macOS-only. For the opt-in uinput input backend,
+run `./scripts/setup-uinput.sh` once (it asks for sudo) and log out and back in; the portal
+backend is the default and needs no setup.
 
 While a session runs:
 
@@ -285,7 +292,7 @@ flowchart LR
     Screen["Your screen"] -- "pictures" --> App
     App["OpenSkyDrive<br/>(local, Rust)"] <-- "audio, pictures,<br/>command lines" --> Model["Realtime<br/>voice model"]
     App -- "speech" --> You
-    App -- "mouse and keyboard events" --> Mac["macOS apps"]
+    App -- "mouse and keyboard events" --> Apps["apps"]
     App -- "shapes and labels" --> Overlay["Click-through overlay"]
 ```
 
@@ -339,7 +346,7 @@ Coordinates are pixels in the picture the model sees, origin at the top left.
   transcribed; `--no-log` turns the session log off.
 - Your screen and microphone audio go to the model provider while a session runs.
 
-This is **not a sandbox**: the model can click and type anywhere else on your Mac, and text on
+This is **not a sandbox**: the model can click and type anywhere else on your computer, and text on
 your screen can influence it. [SECURITY.md](SECURITY.md) has the details and the known limits.
 
 On Linux, the same safety model applies. One gap is accepted for v1: on Wayland the
@@ -354,7 +361,8 @@ each capture instead.
 - [x] On-screen drawing overlay
 - [x] Session log, menu-bar item, automatic session renewal
 - [x] Linux: core loop (capture, input, key store, session log, doctor)
-- [ ] Linux: voice loop, app opening, overlay, wake word
+- [x] Linux: voice loop and drawing overlay
+- [ ] Linux: app opening, window commands, wake word and echo cancellation
 - [ ] A second model provider (Gemini Live)
 - [ ] Window commands (maximise, minimise, close)
 - [ ] Signed and notarized downloads, so nobody has to build from source
@@ -375,7 +383,7 @@ each capture instead.
 | Symptom | Try |
 |---|---|
 | `doctor` says the overlay is missing | Install GTK4 layer-shell development packages (`scripts/linux-deps.sh`); the overlay needs them |
-| `doctor` says `/dev/uinput` is missing | `/dev/uinput` needs an ACL for your user; use the portal backend (the default) until the uinput backend is available |
+| `doctor` says `/dev/uinput` is missing | Run `./scripts/setup-uinput.sh` once (it needs sudo) and log out and back in; the portal backend is the default and needs no setup |
 | `doctor` says the capture portal is missing | Make sure `xdg-desktop-portal` and `xdg-desktop-portal-gtk` (or your desktop's portal) are running |
 | No OpenAI API key | Paste it into `$XDG_CONFIG_HOME/openskydrive/openai-api-key` (mode 0600), or ensure the Secret Service is running and store it there |
 
@@ -384,9 +392,9 @@ each capture instead.
 | Path | Purpose |
 |---|---|
 | `crates/osd-command` | The command language: types and parser |
-| `crates/osd-input` | Carries out input commands as macOS events; watches for your own key presses |
-| `crates/osd-overlay` | The drawing overlay |
-| `crates/osd-capture` | Screen pictures through ScreenCaptureKit |
+| `crates/osd-input` | Carries out input commands as macOS events or Linux portal/uinput events; watches for your own key presses |
+| `crates/osd-overlay` | The drawing overlay (AppKit on macOS, GTK4 layer-shell on Linux) |
+| `crates/osd-capture` | Screen pictures through ScreenCaptureKit (macOS) or the ScreenCast portal (Linux) |
 | `crates/osd-inspect` | The frontmost app's accessibility tree as text |
 | `crates/osd-audio` | Microphone and speaker, with echo cancellation |
 | `crates/osd-engine` | The realtime model session |

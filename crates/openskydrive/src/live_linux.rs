@@ -220,7 +220,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     // Linux has no display configuration to read, so the picture is `picture_width`
     // pixels wide and 16:9 tall; the first capture reports the real size.
     let width = options.picture_width;
-    let height = (width * 9 / 16) as u32;
+    let height = width * 9 / 16;
 
     if !options.no_log {
         match session_log::start() {
