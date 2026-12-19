@@ -160,8 +160,7 @@ cargo build -p openskydrive
 
 > The Linux port is a work in progress: the core loop (capture, input, key store, session
 > log, doctor) works, but the voice loop, app opening, overlay, and wake word are not yet
-> available. See the [roadmap](#roadmap) and [T5 tracking](.github/PLANNING.md) for what is
-> left before Linux is feature-complete.
+> available. See the [roadmap](#roadmap) for what is left before Linux is feature-complete.
 
 ## Build from source
 
@@ -192,6 +191,31 @@ Steps 2 and 3 can also be done in the app's own dialogs: `open target/OpenSkyDri
 `scripts/bundle.sh` signs the app with the first code-signing identity in your keychain.
 Without one it uses an ad hoc signature, which works, but macOS then asks for the permissions
 again after every rebuild. Set `OSD_SIGN_IDENTITY` to choose an identity.
+
+### Linux
+
+You need [Rust](https://rustup.rs) and the GTK4/libxkbcommon/ALSA development packages
+(`scripts/linux-deps.sh` prints the exact `dnf` or `apt-get` command).
+
+```bash
+git clone https://github.com/OpenSkyDrive/openskydrive.git
+cd openskydrive
+
+# 1. Install system packages.
+sudo dnf install $(scripts/linux-deps.sh | tail -1)
+
+# 2. Build the app.
+cargo build -p openskydrive
+
+# 3. Check what is available.
+./scripts/osd doctor
+
+# 4. Talk to it by hand first (no model needed).
+printf 'move 400,300\nrect 380,280,420,320 green\n' | ./scripts/osd run
+```
+
+The voice loop (`start`), app opening, and the overlay are not yet available on Linux; see
+the [roadmap](#roadmap).
 
 ## Using it
 
@@ -352,7 +376,7 @@ each capture instead.
 | Symptom | Try |
 |---|---|
 | `doctor` says the overlay is missing | Install GTK4 layer-shell development packages (`scripts/linux-deps.sh`); the overlay needs them |
-| `doctor` says `/dev/uinput` is missing | Run `scripts/setup-uinput.sh` to grant your user access, then use `--input-backend uinput` |
+| `doctor` says `/dev/uinput` is missing | `/dev/uinput` needs an ACL for your user; use the portal backend (the default) until the uinput backend is available |
 | `doctor` says the capture portal is missing | Make sure `xdg-desktop-portal` and `xdg-desktop-portal-gtk` (or your desktop's portal) are running |
 | No OpenAI API key | Paste it into `$XDG_CONFIG_HOME/openskydrive/openai-api-key` (mode 0600), or ensure the Secret Service is running and store it there |
 
