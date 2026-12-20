@@ -1,6 +1,6 @@
 #!/bin/bash
-# Builds the release download: a universal OpenSkyDrive.app (Apple silicon and Intel) in
-# dist/OpenSkyDrive.zip, with its SHA-256 beside it.
+# Builds the release download: a universal OpenEye.app (Apple silicon and Intel) in
+# dist/OpenEye.zip, with its SHA-256 beside it.
 #
 # Signing: $OSD_SIGN_IDENTITY (a Developer ID Application identity for a public release),
 # else an ad hoc signature.
@@ -13,16 +13,16 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 dist="$root/dist"
-app="$root/target/OpenSkyDrive.app"
-archive="$dist/OpenSkyDrive.zip"
+app="$root/target/OpenEye.app"
+archive="$dist/OpenEye.zip"
 
 targets=(aarch64-apple-darwin x86_64-apple-darwin)
 binaries=()
 for target in "${targets[@]}"; do
-    cargo build --manifest-path "$root/Cargo.toml" --release --locked -p openskydrive --target "$target"
-    binaries+=("$root/target/$target/release/openskydrive")
+    cargo build --manifest-path "$root/Cargo.toml" --release --locked -p openeye --target "$target"
+    binaries+=("$root/target/$target/release/openeye")
 done
-universal="$root/target/openskydrive-universal"
+universal="$root/target/openeye-universal"
 lipo -create -output "$universal" "${binaries[@]}"
 
 OSD_SIGN_IDENTITY="${OSD_SIGN_IDENTITY:--}" OSD_BINARY="$universal" "$root/scripts/bundle.sh" release >/dev/null
@@ -45,5 +45,5 @@ if [ -n "${OSD_NOTARY_PROFILE:-}" ]; then
     ditto -c -k --keepParent "$app" "$archive"
 fi
 
-(cd "$dist" && shasum -a 256 OpenSkyDrive.zip > OpenSkyDrive.zip.sha256)
+(cd "$dist" && shasum -a 256 OpenEye.zip > OpenEye.zip.sha256)
 echo "$archive"

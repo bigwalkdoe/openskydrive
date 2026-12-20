@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs the bundled app as its own app and waits for it.
 #
-# On macOS it launches OpenSkyDrive.app with `open`; on Linux it runs the
+# On macOS it launches OpenEye.app with `open`; on Linux it runs the
 # bare binary directly.
 #
 # - Output is shown as it is produced.
@@ -13,9 +13,9 @@
 #   is the one exception. On Linux the environment is passed through.
 # - The app's exit status is not passed through on macOS, because `open` does not report it.
 #
-# Usage: scripts/osd doctor --request
-#        scripts/osd start
-#        scripts/osd run < commands.txt
+# Usage: scripts/oe doctor --request
+#        scripts/oe start
+#        scripts/oe run < commands.txt
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -55,8 +55,8 @@ trap 'stop_app; exit 129' HUP
 
 if [ "$platform" = Darwin ]; then
     # --- macOS ---------------------------------------------------------------
-    app="$root/target/OpenSkyDrive.app"
-    [ -x "$app/Contents/MacOS/openskydrive" ] || { echo "Run scripts/bundle.sh first." >&2; exit 1; }
+    app="$root/target/OpenEye.app"
+    [ -x "$app/Contents/MacOS/openeye" ] || { echo "Run scripts/bundle.sh first." >&2; exit 1; }
 
     environment=()
     if [ -n "${RUST_LOG:-}" ]; then
@@ -73,8 +73,8 @@ if [ "$platform" = Darwin ]; then
     grep -v 'Unable to block on application' "$work/open_err" >&2 || true
 else
     # --- Linux ---------------------------------------------------------------
-    binary="$root/target/debug/openskydrive"
-    [ -x "$binary" ] || { echo "Run 'cargo build -p openskydrive' first." >&2; exit 1; }
+    binary="$root/target/debug/openeye"
+    [ -x "$binary" ] || { echo "Run 'cargo build -p openeye' first." >&2; exit 1; }
 
     environment=()
     if [ -n "${RUST_LOG:-}" ]; then

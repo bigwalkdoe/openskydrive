@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds target/OpenSkyDrive.app and signs it.
+# Builds target/OpenEye.app and signs it.
 #
 # macOS grants Accessibility, Screen Recording and Microphone access to an app, identified by
 # its signature. Running the bare binary would attach those grants to whichever terminal
@@ -14,16 +14,16 @@ set -euo pipefail
 
 profile="${1:-debug}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
-app="$root/target/OpenSkyDrive.app"
+app="$root/target/OpenEye.app"
 
 binary="${OSD_BINARY:-}"
 if [ -z "$binary" ]; then
     if [ "$profile" = release ]; then
-        cargo build --manifest-path "$root/Cargo.toml" --release --locked -p openskydrive
+        cargo build --manifest-path "$root/Cargo.toml" --release --locked -p openeye
     else
-        cargo build --manifest-path "$root/Cargo.toml" -p openskydrive
+        cargo build --manifest-path "$root/Cargo.toml" -p openeye
     fi
-    binary="$root/target/$profile/openskydrive"
+    binary="$root/target/$profile/openeye"
 fi
 
 # Start clean, so nothing from an earlier build stays inside the signed bundle.
@@ -31,7 +31,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$root/packaging/Info.plist" "$app/Contents/Info.plist"
 cp "$root/packaging/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
-cp "$binary" "$app/Contents/MacOS/openskydrive"
+cp "$binary" "$app/Contents/MacOS/openeye"
 
 # The app's version is the workspace's.
 version="$(awk -F'"' '/^\[workspace.package\]/ {found = 1} found && /^version/ {print $2; exit}' "$root/Cargo.toml")"
