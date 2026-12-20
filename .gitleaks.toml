@@ -1,0 +1,17 @@
+# openeye gitleaks config.
+title = "openeye gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Vendored third-party code, lockfiles, generated assets, and placeholder keys in tests"
+paths = [
+  '''Cargo.lock''',
+  '''package-lock.json''',
+  '''pnpm-lock.yaml''',
+  '''yarn.lock''',
+  '''assets/''',
+]
+regexTarget = "match"
+regexes = ['''sk-test-123456789''', '''sk-proj-abc123''']
