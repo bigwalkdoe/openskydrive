@@ -18,8 +18,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release:
-    name: Build and publish
+  release-macos:
+    name: Build and publish (macOS)
     runs-on: macos-latest
     permissions:
       contents: write
@@ -73,10 +73,10 @@ jobs:
           echo "OSD_SIGN_IDENTITY=$SIGN_IDENTITY" >> "$GITHUB_ENV"
           if [ -n "$NOTARY_KEY" ] && [ -n "$NOTARY_KEY_ID" ] && [ -n "$NOTARY_ISSUER" ]; then
             printf '%s' "$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
-            xcrun notarytool store-credentials openskydrive-notary --key "$RUNNER_TEMP/notary.p8" \
+            xcrun notarytool store-credentials openeye-notary --key "$RUNNER_TEMP/notary.p8" \
               --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --keychain "$keychain"
             rm "$RUNNER_TEMP/notary.p8"
-            echo "OSD_NOTARY_PROFILE=openskydrive-notary" >> "$GITHUB_ENV"
+            echo "OSD_NOTARY_PROFILE=openeye-notary" >> "$GITHUB_ENV"
             echo "OSD_NOTARY_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
             echo "is_notarised=true" >> "$GITHUB_OUTPUT"
           else
@@ -108,16 +108,56 @@ jobs:
             echo "## Install"
             echo
             echo '```'
-            echo "curl -fsSL https://raw.githubusercontent.com/OpenSkyDrive/openskydrive/main/scripts/install.sh | bash"
+            echo "curl -fsSL https://raw.githubusercontent.com/bigwalkdoe/openeye/main/scripts/install.sh | bash"
             echo '```'
             echo
             if [ "$IS_NOTARISED" = true ]; then
-              echo "Or download OpenSkyDrive.zip below, unzip it and move the app to Applications. It is signed and notarised."
+              echo "Or download OpenEye.zip below, unzip it and move the app to Applications. It is signed and notarised."
             else
               echo "This build is not notarised by Apple. Use the command above; an app downloaded in a browser is blocked by macOS until you allow it under System Settings > Privacy & Security."
             fi
             echo
-            echo "SHA-256: \`$(awk '{print $1}' dist/OpenSkyDrive.zip.sha256)\`"
+            echo "SHA-256: \`$(awk '{print $1}' dist/OpenEye.zip.sha256)\`"
           } > "$RUNNER_TEMP/notes.md"
-          gh release create "$TAG" dist/OpenSkyDrive.zip dist/OpenSkyDrive.zip.sha256 \
-            --title "OpenSkyDrive $TAG" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
+          gh release create "$TAG" dist/OpenEye.zip dist/OpenEye.zip.sha256 \
+            --title "OpenEye $TAG" --notes-file "$RUNNER_TEMP/notes.md" --generate-notes
+
+  release-linux:
+    name: Build and publish (Linux)
+    needs: release-macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install system libraries
+        # gtk4-layer-shell-sys needs libgtk4-layer-shell-dev; the GTK3 package is different.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev libgtk4-layer-shell-dev libpipewire-0.3-dev libxkbcommon-dev libasound2-dev \
+            pkg-config
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Build the binary
+        run: cargo build --release --locked -p openeye
+      - name: Assemble the download
+        run: |
+          mkdir -p dist package
+          cp target/release/openeye package/openeye
+          cp packaging/openeye.desktop package/openeye.desktop
+          cp packaging/AppIcon.icns package/AppIcon.icns
+          cp scripts/oe scripts/setup-uinput.sh scripts/linux-deps.sh package/
+          chmod +x package/oe package/setup-uinput.sh package/linux-deps.sh
+          tar -czf dist/openeye-linux-x86_64.tar.gz -C package .
+          (cd dist && sha256sum openeye-linux-x86_64.tar.gz > openeye-linux-x86_64.tar.gz.sha256)
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release upload "$TAG" \
+            dist/openeye-linux-x86_64.tar.gz dist/openeye-linux-x86_64.tar.gz.sha256 \
+            --clobber
