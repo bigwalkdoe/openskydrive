@@ -11,6 +11,8 @@ mod keymap;
 mod motion;
 mod sink;
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
@@ -21,6 +23,7 @@ pub use key_watch::{
     on_modifier_change,
 };
 pub use motion::CursorSpeed;
+pub use osd_command::MouseButton;
 pub use sink::{EventSink, MouseAction, RecordedEvent, RecordingSink};
 
 /// Why a command could not be turned into input. Messages are written to be sent back to the model.

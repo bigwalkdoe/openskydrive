@@ -2,27 +2,32 @@
 
 #[cfg(target_os = "macos")]
 mod audio_check;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod batch;
 #[cfg(target_os = "macos")]
 mod cursor_demo;
 #[cfg(target_os = "macos")]
 mod doctor;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod gate;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod key_store;
 #[cfg(target_os = "macos")]
 mod live;
+#[cfg(target_os = "linux")]
+mod live_linux;
 #[cfg(target_os = "macos")]
 mod runner;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod session_log;
 #[cfg(target_os = "macos")]
 mod setup;
 #[cfg(target_os = "macos")]
 mod status_item;
 mod waiting;
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 use clap::{Parser, Subcommand};
 
@@ -211,6 +216,10 @@ struct StartOptions {
     /// Seconds to keep the overlay on screen before exiting with --exit-when-idle.
     #[arg(long, default_value_t = 2.0, value_parser = parse_seconds)]
     linger: f64,
+    /// On Linux, which backend carries out the input: the RemoteDesktop portal (default, no
+    /// setup needed) or `/dev/uinput`, which needs the uinput setup. Ignored on macOS.
+    #[arg(long, default_value_t = InputBackend::Portal)]
+    input_backend: InputBackend,
 }
 
 /// Options for the `run` subcommand.
@@ -229,6 +238,30 @@ struct RunOptions {
     /// Write a PNG of the overlay to this path after the last command.
     #[arg(long)]
     snapshot: Option<std::path::PathBuf>,
+    /// On Linux, which backend carries out the input: the RemoteDesktop portal (default, no
+    /// setup needed) or `/dev/uinput`, which needs `scripts/setup-uinput.sh`. Ignored on macOS.
+    #[arg(long, default_value_t = InputBackend::Portal)]
+    input_backend: InputBackend,
+}
+
+/// On Linux: which backend carries out `run` input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+enum InputBackend {
+    /// The xdg-desktop-portal RemoteDesktop interface. Needs no setup.
+    #[default]
+    Portal,
+    /// A virtual keyboard and pointer in `/dev/uinput`. Needs `scripts/setup-uinput.sh`.
+    #[value(name = "uinput")]
+    Uinput,
+}
+
+impl std::fmt::Display for InputBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InputBackend::Portal => f.write_str("portal"),
+            InputBackend::Uinput => f.write_str("uinput"),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -326,8 +359,15 @@ fn capture_once(path: &std::path::Path, max_width: u32) -> anyhow::Result<()> {
 
 #[cfg(not(target_os = "macos"))]
 fn main() -> anyhow::Result<()> {
-    let _ = Cli::parse();
-    anyhow::bail!("OpenSkyDrive only runs on macOS")
+    #[cfg(target_os = "linux")]
+    {
+        linux::run(Cli::parse())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = Cli::parse();
+        anyhow::bail!("OpenSkyDrive only runs on macOS")
+    }
 }
 
 #[cfg(test)]

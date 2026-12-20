@@ -8,6 +8,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/macOS-14%2B-0B0D12?logo=apple&logoColor=white" alt="macOS 14 or later">
+  <img src="https://img.shields.io/badge/Linux-Fedora%2045-294172?logo=fedora&logoColor=white" alt="Linux Fedora 45">
   <img src="https://img.shields.io/badge/Rust-stable-3B82FF?logo=rust&logoColor=white" alt="Rust stable">
   <img src="https://img.shields.io/badge/licence-MIT%20or%20Apache--2.0-BFDBFF" alt="MIT or Apache-2.0">
   <img src="https://img.shields.io/badge/status-experimental-FF6A1A" alt="Experimental">
@@ -99,6 +100,8 @@ Real sessions, recorded on a Mac. The request is the line at the top or bottom o
 
 ## Install
 
+### macOS
+
 You need a Mac on macOS 14 or later (Apple silicon or Intel) and an OpenAI API key with access
 to the Realtime API. Sessions are billed to that key.
 
@@ -119,6 +122,44 @@ it; `◉ OSD` in the menu bar stops or quits it, and pressing Escape twice stops
 > Releases are not yet notarised by Apple. The command above works as it is; an app
 > downloaded in a browser is blocked by macOS until you allow it under System Settings >
 > Privacy & Security. macOS also asks for the permissions again after each update.
+
+### Linux (Fedora 45 KDE Wayland)
+
+You need Fedora 45 (or another recent distribution), [Rust](https://rustup.rs), and the
+GTK4/libxkbcommon/ALSA development packages (`scripts/linux-deps.sh` prints the exact
+`dnf` or `apt-get` command). An OpenAI API key with access to the Realtime API is needed
+for voice sessions; sessions are billed to that key.
+
+```bash
+git clone https://github.com/OpenSkyDrive/openskydrive.git
+cd openskydrive
+
+# 1. Install system packages.
+sudo dnf install $(scripts/linux-deps.sh | tail -1)
+
+# 2. Build the app.
+cargo build -p openskydrive
+
+# 3. Check what is available.
+./scripts/osd doctor
+
+# 4. Store your OpenAI API key.
+#    The key goes into the Secret Service (org.freedesktop.secrets) if it is running,
+#    otherwise into a mode-0600 file under
+#    $XDG_CONFIG_HOME/openskydrive/openai-api-key (or
+#    ~/.config/openskydrive/openai-api-key). You are asked to type it; it is not shown.
+./scripts/osd setup   # not yet available on Linux; paste the key into the file directly,
+                      # or set OPENAI_API_KEY and run the binary directly.
+
+# 5. Talk to it (core loop only: capture, input overlay, key store, session log).
+#    The voice loop, app opening and the overlay are not yet available on Linux.
+./scripts/osd doctor
+./scripts/osd logs
+```
+
+> The Linux port is a work in progress: the core loop (capture, input, key store, session
+> log, doctor) works, but the voice loop, app opening, overlay, and wake word are not yet
+> available. See the [roadmap](#roadmap) for what is left before Linux is feature-complete.
 
 ## Build from source
 
@@ -150,18 +191,47 @@ Steps 2 and 3 can also be done in the app's own dialogs: `open target/OpenSkyDri
 Without one it uses an ad hoc signature, which works, but macOS then asks for the permissions
 again after every rebuild. Set `OSD_SIGN_IDENTITY` to choose an identity.
 
+### Linux
+
+You need [Rust](https://rustup.rs) and the GTK4/libxkbcommon/ALSA development packages
+(`scripts/linux-deps.sh` prints the exact `dnf` or `apt-get` command).
+
+```bash
+git clone https://github.com/OpenSkyDrive/openskydrive.git
+cd openskydrive
+
+# 1. Install system packages.
+sudo dnf install $(scripts/linux-deps.sh | tail -1)
+
+# 2. Build the app.
+cargo build -p openskydrive
+
+# 3. Check what is available.
+./scripts/osd doctor
+
+# 4. Talk to it by hand first (no model needed).
+printf 'move 400,300\nrect 380,280,420,320 green\n' | ./scripts/osd run
+```
+
+The voice loop (`start`), app opening, and the overlay are not yet available on Linux; see
+the [roadmap](#roadmap).
+
 ## Using it
 
 ```bash
-scripts/osd start                               # talk to it
+scripts/osd start                               # talk to it (macOS only; voice loop not on Linux yet)
 scripts/osd start --say "Open Safari"           # type the first request instead of saying it
 scripts/osd start --no-audio --say "Circle the Apple menu" --exit-when-idle
 
 scripts/osd logs                                # what was said and done in the last session
-scripts/osd audio-check                         # how well echo cancellation works on this Mac
-scripts/osd doctor                              # permission status
-scripts/osd cursor-demo                         # the assistant's cursor in every state; nothing is clicked
+scripts/osd audio-check                         # how well echo cancellation works on this Mac (macOS only)
+scripts/osd doctor                              # permission/backend status (macOS and Linux)
+scripts/osd cursor-demo                         # the assistant's cursor in every state; nothing is clicked (macOS only)
 ```
+
+On Linux, `doctor` reports which backends are available (capture portal, input portal/uinput,
+overlay, key store, session log directory). `run`, `capture` and `logs` work; `start` (the
+voice loop), `audio-check`, `cursor-demo`, and `setup` are not yet available.
 
 While a session runs:
 
@@ -200,9 +270,11 @@ The command language can be run directly, which is how the input and drawing cod
 ```bash
 printf 'move 400,300\nrect 380,280,420,320 green\n' | scripts/osd run
 scripts/osd run --no-input < drawing.txt        # draw only, never touch input
-scripts/osd inspect                             # frontmost app's interface as text
+scripts/osd inspect                             # frontmost app's interface as text (macOS only)
 scripts/osd capture /tmp/screen.jpg             # one picture, as the model sees it
 ```
+
+On Linux, `run`, `capture` work; `inspect` is not available.
 </details>
 
 ## How it works
@@ -270,12 +342,19 @@ Coordinates are pixels in the picture the model sees, origin at the top left.
 This is **not a sandbox**: the model can click and type anywhere else on your Mac, and text on
 your screen can influence it. [SECURITY.md](SECURITY.md) has the details and the known limits.
 
+On Linux, the same safety model applies. One gap is accepted for v1: on Wayland the
+protected-app guard (keeping password manager windows out of pictures) cannot yet be enforced,
+because a PipeWire screencast stream cannot exclude windows. The app hides its overlay around
+each capture instead.
+
 ## Roadmap
 
 - [x] Voice in and out, with echo cancellation and noise handling
 - [x] Mouse, keyboard, app switching, zoom
 - [x] On-screen drawing overlay
 - [x] Session log, menu-bar item, automatic session renewal
+- [x] Linux: core loop (capture, input, key store, session log, doctor)
+- [ ] Linux: voice loop, app opening, overlay, wake word
 - [ ] A second model provider (Gemini Live)
 - [ ] Window commands (maximise, minimise, close)
 - [ ] Signed and notarized downloads, so nobody has to build from source
@@ -291,6 +370,15 @@ your screen can influence it. [SECURITY.md](SECURITY.md) has the details and the
 | It clicks slightly off target | Ask it to zoom first, or try `--picture-width 1600` |
 | Something went wrong and you want to see why | `scripts/osd logs` |
 
+### Linux
+
+| Symptom | Try |
+|---|---|
+| `doctor` says the overlay is missing | Install GTK4 layer-shell development packages (`scripts/linux-deps.sh`); the overlay needs them |
+| `doctor` says `/dev/uinput` is missing | `/dev/uinput` needs an ACL for your user; use the portal backend (the default) until the uinput backend is available |
+| `doctor` says the capture portal is missing | Make sure `xdg-desktop-portal` and `xdg-desktop-portal-gtk` (or your desktop's portal) are running |
+| No OpenAI API key | Paste it into `$XDG_CONFIG_HOME/openskydrive/openai-api-key` (mode 0600), or ensure the Secret Service is running and store it there |
+
 ## Project layout
 
 | Path | Purpose |
@@ -303,7 +391,7 @@ your screen can influence it. [SECURITY.md](SECURITY.md) has the details and the
 | `crates/osd-audio` | Microphone and speaker, with echo cancellation |
 | `crates/osd-engine` | The realtime model session |
 | `crates/openskydrive` | The app: `start`, `run`, `doctor`, `logs` and the rest |
-| `packaging/`, `scripts/` | App bundle metadata, build and launch scripts |
+| `packaging/`, `scripts/` | App bundle metadata, build and launch scripts (`scripts/osd` works on macOS and Linux) |
 
 ## Contributing
 

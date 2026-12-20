@@ -16,3 +16,10 @@ thiserror = "2.0.21"
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 core-graphics = { version = "0.25.0", features = ["highsierra"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14.3", features = ["remote_desktop", "screencast"] }
+evdev = "0.13"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros"] }
+tracing = "0.1"
+zbus = "5"
