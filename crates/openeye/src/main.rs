@@ -1,4 +1,4 @@
-//! OpenSkyDrive: voice-first computer control for macOS.
+//! OpenEye: voice-first computer control for macOS and Linux.
 
 #[cfg(target_os = "macos")]
 mod audio_check;
@@ -31,17 +31,17 @@ mod linux;
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
-#[command(name = "openskydrive", version, about)]
+#[command(name = "openeye", version, about)]
 struct Cli {
     /// With no subcommand the app sets up what is missing and starts a session, which is
     /// what happens when it is opened from Finder.
     #[command(subcommand)]
     command: Option<CliCommand>,
-    /// Set by `scripts/osd`: the directory relative paths in the arguments are resolved
+    /// Set by `scripts/oe`: the directory relative paths in the arguments are resolved
     /// against. An app started through Launch Services runs in `/`.
     #[arg(long, global = true, hide = true)]
     working_dir: Option<std::path::PathBuf>,
-    /// Set by `scripts/osd`: a token that lets the script find this exact process again.
+    /// Set by `scripts/oe`: a token that lets the script find this exact process again.
     #[arg(long, global = true, hide = true)]
     launch_id: Option<String>,
 }
@@ -294,7 +294,7 @@ fn default_open_options(should_ask_for_key: bool) -> OpenOptions {
         #[command(flatten)]
         options: OpenOptions,
     }
-    let mut options = Defaults::parse_from(["openskydrive"]).options;
+    let mut options = Defaults::parse_from(["openeye"]).options;
     options.ask_for_key = should_ask_for_key;
     options
 }
@@ -421,7 +421,7 @@ mod tests {
     }
 
     fn parse_cli(arguments: &[&str]) -> Result<Cli, clap::Error> {
-        Cli::try_parse_from(std::iter::once("openskydrive").chain(arguments.iter().copied()))
+        Cli::try_parse_from(std::iter::once("openeye").chain(arguments.iter().copied()))
     }
 
     #[test]
