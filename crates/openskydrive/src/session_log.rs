@@ -34,6 +34,7 @@ pub fn directory() -> Option<PathBuf> {
     directory_in(std::env::var_os("HOME").as_deref())
 }
 
+#[cfg(target_os = "macos")]
 fn directory_in(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     home.map(Path::new).filter(|home| home.is_absolute()).map(|home| home.join("Library/Logs/OpenSkyDrive"))
 }
@@ -306,6 +307,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn empty_or_relative_home_never_returns_a_log_directory() {
         use std::ffi::OsStr;
