@@ -468,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn reopen_keeps_the_options_scripts_osd_puts_before_open() {
+    fn reopen_keeps_the_options_scripts_oe_puts_before_open() {
         let given = strings(&["--working-dir", "/p", "--launch-id", "abc", "open", "--voice", "cedar"]);
         assert_eq!(
             reopen_arguments(&given),
