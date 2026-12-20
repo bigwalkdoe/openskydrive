@@ -149,6 +149,8 @@ jobs:
           cp target/release/openeye package/openeye
           cp packaging/openeye.desktop package/openeye.desktop
           cp packaging/AppIcon.icns package/AppIcon.icns
+          cp packaging/openeye.png package/openeye.png
+          cp packaging/openeye-linux-install.md package/README.md
           cp scripts/oe scripts/setup-uinput.sh scripts/linux-deps.sh package/
           chmod +x package/oe package/setup-uinput.sh package/linux-deps.sh
           tar -czf dist/openeye-linux-x86_64.tar.gz -C package .
