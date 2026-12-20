@@ -1,6 +1,6 @@
 # Security
 
-OpenSkyDrive lets a language model see your screen and use your mouse and keyboard. Read
+OpenEye lets a language model see your screen and use your mouse and keyboard. Read
 this before running it on a machine that matters.
 
 ## What leaves your Mac
@@ -21,8 +21,8 @@ carries no key, no picture and nothing about you or the session; like any reques
 GitHub your network address. `--no-update-check` turns it off.
 
 Nothing is sent anywhere else. The app keeps a log of each session on your Mac, in
-`~/Library/Logs/OpenSkyDrive` (the newest 30); on Linux it is under
-`$XDG_STATE_HOME/openskydrive` (or `~/.local/state/openskydrive`). It holds what was said and
+`~/Library/Logs/OpenEye` (the newest 30); on Linux it is under
+`$XDG_STATE_HOME/openeye` (or `~/.local/state/openeye`). It holds what was said and
 which commands ran. Text the model typed is recorded only as a length, but what you say is
 recorded as the service transcribed it, so anything you dictate is in the log. `--no-log`
 turns the log off. Pictures and audio are not stored.

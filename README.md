@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/brand/banner.png" alt="OpenSkyDrive: a voice assistant that shares your Mac" width="100%">
+  <img src="assets/brand/banner.png" alt="OpenEye: a voice assistant that shares your Mac" width="100%">
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
 
 ---
 
-OpenSkyDrive is an open-source voice assistant for macOS and Linux, written in Rust. There is
+OpenEye is an open-source voice assistant for macOS and Linux, written in Rust. There is
 no chat window: you start it, you talk, and it works on the screen in front of you. The wake
 word is available on macOS.
 
@@ -72,7 +72,7 @@ Real sessions, recorded on a Mac. The request is the line at the top or bottom o
 </table>
 
 <p align="center">
-  The last two clips are from the <a href="assets/demo/openskydrive-demo.mp4">full voice demo</a>
+  The last two clips are from the <a href="assets/demo/openeye-demo.mp4">full voice demo</a>
   (2 min 25 s, one real session with the waits shortened; download to play). It was recorded before
   the cursor became the wing mark.
 </p>
@@ -107,25 +107,25 @@ You need a Mac on macOS 14 or later (Apple silicon or Intel) and an OpenAI API k
 to the Realtime API. Sessions are billed to that key.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/OpenSkyDrive/openskydrive/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/bigwalkdoe/openeye/main/scripts/install.sh | bash
 ```
 
-This downloads the latest release, checks it against its checksum, puts OpenSkyDrive in
+This downloads the latest release, checks it against its checksum, puts OpenEye in
 Applications and opens it. The app then asks for two things, once:
 
 1. **Your API key.** Paste it; it is kept in your Mac's keychain and sent only to OpenAI.
 2. **Three permissions**: Accessibility, Screen Recording and Microphone. The app opens the
    right page of System Settings for each.
 
-After that it is listening. Open OpenSkyDrive from Applications or Spotlight whenever you want
-it; `◉ OSD` in the menu bar stops or quits it, and pressing Escape twice stops what it is doing.
+After that it is listening. Open OpenEye from Applications or Spotlight whenever you want
+it; `◉ OE` in the menu bar stops or quits it, and pressing Escape twice stops what it is doing.
 
 > Releases are not yet notarised by Apple. The command above works as it is; an app
 > downloaded in a browser is blocked by macOS until you allow it under System Settings >
 > Privacy & Security. macOS also asks for the permissions again after each update.
 >
-> That command installs the upstream OpenSkyDrive release; this fork does not publish macOS
-> releases yet. To run this code on macOS, build from source below.
+> That command installs the latest release from this fork. No OpenEye releases are published
+> yet, so build from source below until the first tagged release is pushed.
 
 ### Linux (Fedora 45 KDE Wayland)
 
@@ -142,22 +142,22 @@ cd openeye
 sudo dnf install $(scripts/linux-deps.sh | tail -1)
 
 # 2. Build the app.
-cargo build -p openskydrive
+cargo build -p openeye
 
 # 3. Check what is available.
-./scripts/osd doctor
+./scripts/oe doctor
 
 # 4. Store your OpenAI API key.
-#    There is no `setup` dialog on Linux (./scripts/osd setup is macOS-only): put the key
+#    There is no `setup` dialog on Linux (./scripts/oe setup is macOS-only): put the key
 #    in the Secret Service (org.freedesktop.secrets) if it is running, or paste it into a
-#    mode-0600 file under $XDG_CONFIG_HOME/openskydrive/openai-api-key (or
-#    ~/.config/openskydrive/openai-api-key). You can also set OPENAI_API_KEY and run the
+#    mode-0600 file under $XDG_CONFIG_HOME/openeye/openai-api-key (or
+#    ~/.config/openeye/openai-api-key). You can also set OPENAI_API_KEY and run the
 #    binary directly.
 
 # 5. Talk to it.
-./scripts/osd start
-./scripts/osd doctor
-./scripts/osd logs
+./scripts/oe start
+./scripts/oe doctor
+./scripts/oe logs
 ```
 
 > Linux supports the core loop (capture, input, key store, session log, doctor), the voice
@@ -178,19 +178,19 @@ cd openeye
 # 1. Build the app. macOS gives permissions to the app, not to your terminal.
 scripts/bundle.sh release
 
-# 2. Grant the permissions. This opens the system prompts; then switch OpenSkyDrive on under
+# 2. Grant the permissions. This opens the system prompts; then switch OpenEye on under
 #    System Settings > Privacy & Security > Accessibility and > Screen & System Audio Recording.
-scripts/osd doctor --request
-scripts/osd doctor              # should say "granted" (the microphone is asked on first use)
+scripts/oe doctor --request
+scripts/oe doctor              # should say "granted" (the microphone is asked on first use)
 
 # 3. Store your OpenAI API key in the keychain. You are asked to type it; it is not shown.
-security add-generic-password -s openskydrive.openai -a default -w
+security add-generic-password -s openeye.openai -a default -w
 
 # 4. Talk to it.
-scripts/osd start
+scripts/oe start
 ```
 
-Steps 2 and 3 can also be done in the app's own dialogs: `open target/OpenSkyDrive.app`.
+Steps 2 and 3 can also be done in the app's own dialogs: `open target/OpenEye.app`.
 
 `scripts/bundle.sh` signs the app with the first code-signing identity in your keychain.
 Without one it uses an ad hoc signature, which works, but macOS then asks for the permissions
@@ -209,13 +209,13 @@ cd openeye
 sudo dnf install $(scripts/linux-deps.sh | tail -1)
 
 # 2. Build the app.
-cargo build -p openskydrive
+cargo build -p openeye
 
 # 3. Check what is available.
-./scripts/osd doctor
+./scripts/oe doctor
 
 # 4. Talk to it by hand first (no model needed).
-printf 'move 400,300\nrect 380,280,420,320 green\n' | ./scripts/osd run
+printf 'move 400,300\nrect 380,280,420,320 green\n' | ./scripts/oe run
 ```
 
 The voice loop (`start`) and the drawing overlay work on Linux; app opening, window commands
@@ -224,14 +224,14 @@ and the wake word are macOS-only. See the [roadmap](#roadmap).
 ## Using it
 
 ```bash
-scripts/osd start                               # talk to it (macOS and Linux)
-scripts/osd start --say "Open Safari"           # type the first request instead of saying it
-scripts/osd start --no-audio --say "Circle the Apple menu" --exit-when-idle
+scripts/oe start                               # talk to it (macOS and Linux)
+scripts/oe start --say "Open Safari"           # type the first request instead of saying it
+scripts/oe start --no-audio --say "Circle the Apple menu" --exit-when-idle
 
-scripts/osd logs                                # what was said and done in the last session
-scripts/osd audio-check                         # how well echo cancellation works on this Mac (macOS only)
-scripts/osd doctor                              # permission/backend status (macOS and Linux)
-scripts/osd cursor-demo                         # the assistant's cursor in every state; nothing is clicked (macOS only)
+scripts/oe logs                                # what was said and done in the last session
+scripts/oe audio-check                         # how well echo cancellation works on this Mac (macOS only)
+scripts/oe doctor                              # permission/backend status (macOS and Linux)
+scripts/oe cursor-demo                         # the assistant's cursor in every state; nothing is clicked (macOS only)
 ```
 
 On Linux, `doctor` reports which backends are available (capture portal, input portal/uinput,
@@ -257,15 +257,15 @@ While a session runs:
 Useful `start` options: `--voice NAME`, `--model NAME`, `--picture-width PIXELS`,
 `--watch-seconds N` (how often to check for a changed screen; 0 turns it off),
 `--no-echo-cancellation`, `--no-log`, `--no-cursor` (start without the assistant's cursor), `--no-update-check` (do not ask GitHub at start whether a newer version exists), `--keychain-service NAME`, `--locator-model NAME` (the vision model that finds what `click on`, `move on`, `drag on` and `find` describe, from one more picture of the screen each time; empty turns it off), and `--record` (lets screen
-recordings see the drawings, which are hidden from them by default). `scripts/osd start --help`
+recordings see the drawings, which are hidden from them by default). `scripts/oe start --help`
 lists them all.
 
 <details>
 <summary><b>Using an environment variable instead of the keychain</b></summary>
 
-`scripts/osd` starts the app the way Finder would, so it does not pass your shell's
+`scripts/oe` starts the app the way Finder would, so it does not pass your shell's
 environment on. To use `OPENAI_API_KEY`, run the binary directly:
-`target/OpenSkyDrive.app/Contents/MacOS/openskydrive start`. Permissions then belong to your
+`target/OpenEye.app/Contents/MacOS/openeye start`. Permissions then belong to your
 terminal.
 </details>
 
@@ -275,10 +275,10 @@ terminal.
 The command language can be run directly, which is how the input and drawing code is tested:
 
 ```bash
-printf 'move 400,300\nrect 380,280,420,320 green\n' | scripts/osd run
-scripts/osd run --no-input < drawing.txt        # draw only, never touch input
-scripts/osd inspect                             # frontmost app's interface as text (macOS only)
-scripts/osd capture /tmp/screen.jpg             # one picture, as the model sees it
+printf 'move 400,300\nrect 380,280,420,320 green\n' | scripts/oe run
+scripts/oe run --no-input < drawing.txt        # draw only, never touch input
+scripts/oe inspect                             # frontmost app's interface as text (macOS only)
+scripts/oe capture /tmp/screen.jpg             # one picture, as the model sees it
 ```
 
 On Linux, `run`, `capture` work; `inspect` is not available.
@@ -290,7 +290,7 @@ On Linux, `run`, `capture` work; `inspect` is not available.
 flowchart LR
     You(("You")) -- "voice" --> App
     Screen["Your screen"] -- "pictures" --> App
-    App["OpenSkyDrive<br/>(local, Rust)"] <-- "audio, pictures,<br/>command lines" --> Model["Realtime<br/>voice model"]
+    App["OpenEye<br/>(local, Rust)"] <-- "audio, pictures,<br/>command lines" --> Model["Realtime<br/>voice model"]
     App -- "speech" --> You
     App -- "mouse and keyboard events" --> Apps["apps"]
     App -- "shapes and labels" --> Overlay["Click-through overlay"]
@@ -373,10 +373,10 @@ each capture instead.
 | Symptom | Try |
 |---|---|
 | `doctor` says a permission is missing after you granted it | Quit and reopen the terminal; if you rebuilt with an ad hoc signature, grant it again |
-| The assistant interrupts itself | `scripts/osd audio-check`; lower the volume, use headphones, or pass `--no-echo-cancellation` |
-| "no OpenAI API key" | Open the app and paste your key (or `scripts/osd setup`), or pass `--keychain-service` with the name you used |
+| The assistant interrupts itself | `scripts/oe audio-check`; lower the volume, use headphones, or pass `--no-echo-cancellation` |
+| "no OpenAI API key" | Open the app and paste your key (or `scripts/oe setup`), or pass `--keychain-service` with the name you used |
 | It clicks slightly off target | Ask it to zoom first, or try `--picture-width 1600` |
-| Something went wrong and you want to see why | `scripts/osd logs` |
+| Something went wrong and you want to see why | `scripts/oe logs` |
 
 ### Linux
 
@@ -385,7 +385,7 @@ each capture instead.
 | `doctor` says the overlay is missing | Install GTK4 layer-shell development packages (`scripts/linux-deps.sh`); the overlay needs them |
 | `doctor` says `/dev/uinput` is missing | Run `./scripts/setup-uinput.sh` once (it needs sudo) and log out and back in; the portal backend is the default and needs no setup |
 | `doctor` says the capture portal is missing | Make sure `xdg-desktop-portal` and `xdg-desktop-portal-gtk` (or your desktop's portal) are running |
-| No OpenAI API key | Paste it into `$XDG_CONFIG_HOME/openskydrive/openai-api-key` (mode 0600), or ensure the Secret Service is running and store it there |
+| No OpenAI API key | Paste it into `$XDG_CONFIG_HOME/openeye/openai-api-key` (mode 0600), or ensure the Secret Service is running and store it there |
 
 ## Project layout
 
@@ -398,8 +398,8 @@ each capture instead.
 | `crates/osd-inspect` | The frontmost app's accessibility tree as text |
 | `crates/osd-audio` | Microphone and speaker, with echo cancellation |
 | `crates/osd-engine` | The realtime model session |
-| `crates/openskydrive` | The app: `start`, `run`, `doctor`, `logs` and the rest |
-| `packaging/`, `scripts/` | App bundle metadata, build and launch scripts (`scripts/osd` works on macOS and Linux) |
+| `crates/openeye` | The app: `start`, `run`, `doctor`, `logs` and the rest |
+| `packaging/`, `scripts/` | App bundle metadata, build and launch scripts (`scripts/oe` works on macOS and Linux) |
 
 ## Contributing
 
@@ -414,4 +414,4 @@ cargo fmt --all --check
 ## Licence
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your
-option. OpenSkyDrive is an independent project and is not affiliated with OpenAI.
+option. OpenEye is an independent project and is not affiliated with OpenAI.

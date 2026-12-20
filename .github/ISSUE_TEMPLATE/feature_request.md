@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Suggest something OpenSkyDrive should do
+about: Suggest something OpenEye should do
 labels: enhancement
 ---
 

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-OpenSkyDrive is an open-source voice assistant for macOS and Linux, written in Rust. There is
+OpenEye is an open-source voice assistant for macOS and Linux, written in Rust. There is
 no chat window: you start it, you talk, and it works on the screen in front of you.
 
 ## Architecture

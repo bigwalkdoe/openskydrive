@@ -1,4 +1,4 @@
-# Contributing to OpenSkyDrive
+# Contributing to OpenEye
 
 Thanks for helping. This project controls a real mouse and keyboard, so correctness and
 safety come before features.
@@ -12,11 +12,11 @@ You need macOS 14 or later, the Xcode command line tools and a stable Rust toolc
 cargo test --workspace                      # hermetic: no network, no input, no permissions
 cargo clippy --workspace --all-targets
 cargo fmt --all
-scripts/bundle.sh                           # builds target/OpenSkyDrive.app
-scripts/osd doctor --request                # grant the permissions to the app
+scripts/bundle.sh                           # builds target/OpenEye.app
+scripts/oe doctor --request                # grant the permissions to the app
 ```
 
-Always try input, capture and audio changes through `scripts/osd`, not the bare binary:
+Always try input, capture and audio changes through `scripts/oe`, not the bare binary:
 macOS grants permissions to the signed app, and the bare binary inherits whatever your
 terminal happens to have.
 
@@ -45,7 +45,7 @@ terminal happens to have.
 
 ## Provenance
 
-OpenSkyDrive is an independent implementation. Do not contribute code, prompts or other
+OpenEye is an independent implementation. Do not contribute code, prompts or other
 material copied from proprietary products, and do not add code that connects to another
 product's private endpoints or uses its credentials.
 

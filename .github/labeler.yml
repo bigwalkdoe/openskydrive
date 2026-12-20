@@ -6,7 +6,7 @@
 # Areas
 app:
   - changed-files:
-      - any-glob-to-any-file: crates/openskydrive/**
+      - any-glob-to-any-file: crates/openeye/**
 audio:
   - changed-files:
       - any-glob-to-any-file: crates/osd-audio/**
@@ -34,7 +34,7 @@ wake word:
           - crates/osd-engine/src/wake*.rs
           - crates/osd-audio/src/speech.rs
           - crates/osd-audio/src/ring.rs
-          - crates/openskydrive/src/live/wake_listener.rs
+          - crates/openeye/src/live/wake_listener.rs
 
 # Kinds of files
 ci:

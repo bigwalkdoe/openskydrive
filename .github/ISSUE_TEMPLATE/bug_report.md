@@ -13,11 +13,11 @@ labels: bug
 **Environment**
 - macOS version:
 - Mac model / chip:
-- OpenSkyDrive version or commit:
-- Output of `scripts/osd doctor`:
+- OpenEye version or commit:
+- Output of `scripts/oe doctor`:
 
 **Session log**
 
-Attach the relevant part of the session log (`scripts/osd logs --path` prints where it is).
+Attach the relevant part of the session log (`scripts/oe logs --path` prints where it is).
 Typed text is already left out of it, but read it first: it contains what you and the
 assistant said.

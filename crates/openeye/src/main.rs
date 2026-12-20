@@ -168,7 +168,7 @@ struct StartOptions {
     #[arg(long)]
     no_log: bool,
     /// Let screen recordings and screen sharing see the drawings, for making a video. The
-    /// assistant's own pictures still leave them out. Use the packaged app (`scripts/osd`).
+    /// assistant's own pictures still leave them out. Use the packaged app (`scripts/oe`).
     #[arg(long)]
     record: bool,
     /// The vision model that `find` asks for exact positions of things the voice model

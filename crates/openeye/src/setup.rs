@@ -284,7 +284,7 @@ fn accept_key(text: &str) -> Result<ApiKey, String> {
 /// The arguments for the copy started by Reopen: the ones this copy was given, so the start
 /// options are kept, marked as coming back from setup. A request to ask for the key again
 /// is dropped: the key was just given. Global options before `open`, such as the ones
-/// `scripts/osd` adds, are kept with it.
+/// `scripts/oe` adds, are kept with it.
 pub fn reopen_arguments(given: &[String]) -> Vec<String> {
     let mut arguments: Vec<String> =
         given.iter().filter(|argument| argument.as_str() != "--ask-for-key").cloned().collect();

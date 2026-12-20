@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to OpenSkyDrive are listed here. The format follows
+All notable changes to OpenEye are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
@@ -15,6 +15,10 @@ the version and date.
   voice session (`start`).
 - `scripts/setup-uinput.sh` to grant access to `/dev/uinput` for the opt-in input backend.
 
+### Changed
+- Rebranded the fork to OpenEye: `openeye` binary, `scripts/oe` launcher, OpenEye
+  identifiers, and release artifacts published from this fork.
+
 ### Fixed
 - Restore the RemoteDesktop portal session from its saved restore token instead of
   asking again on every start.
@@ -28,7 +32,7 @@ The first release: a voice assistant that shares your Mac. It sees the screen, t
 you, and works the mouse and keyboard to do what you ask.
 
 ### Thanks
-- **@joeVenner**, for building OpenSkyDrive and bringing it to this first release.
+- **@joeVenner**, for building OpenEye and bringing it to this first release.
 - **@GDemay**, for fifteen fixes in the first days of the project (#25 to #29, #37 to #46),
   which made the input, the connection, the audio, the wake word, the installer and the
   logs sturdier. Thank you for finding them, and for the careful tests with each one.
@@ -129,5 +133,5 @@ you, and works the mouse and keyboard to do what you ask.
 - **The wake-word thread** no longer keeps its listener alive for good, and stops once it
   is gone (#37, thanks @GDemay).
 
-[Unreleased]: https://github.com/OpenSkyDrive/openskydrive/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/OpenSkyDrive/openskydrive/releases/tag/v0.1.0
+[Unreleased]: https://github.com/bigwalkdoe/openeye/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/bigwalkdoe/openeye/releases/tag/v0.1.0
