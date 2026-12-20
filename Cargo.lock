@@ -2746,7 +2746,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "openeye"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2782,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "osd-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2",
  "cpal",
@@ -2796,7 +2796,7 @@ dependencies = [
 
 [[package]]
 name = "osd-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ashpd",
  "block2",
@@ -2815,14 +2815,14 @@ dependencies = [
 
 [[package]]
 name = "osd-command"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "osd-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "futures-util",
@@ -2837,7 +2837,7 @@ dependencies = [
 
 [[package]]
 name = "osd-input"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ashpd",
  "core-foundation",
@@ -2852,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "osd-inspect"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -2864,7 +2864,7 @@ dependencies = [
 
 [[package]]
 name = "osd-overlay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cairo-rs",
  "dispatch2",

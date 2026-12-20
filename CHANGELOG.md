@@ -9,6 +9,8 @@ the version and date.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
 ### Added
 - Linux: ScreenCast capture, portal/uinput input, a GTK4 layer-shell overlay, the
   Secret Service key store with a 0600 file fallback, the session log and the live
@@ -133,5 +135,6 @@ you, and works the mouse and keyboard to do what you ask.
 - **The wake-word thread** no longer keeps its listener alive for good, and stops once it
   is gone (#37, thanks @GDemay).
 
-[Unreleased]: https://github.com/bigwalkdoe/openeye/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/bigwalkdoe/openeye/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/bigwalkdoe/openeye/releases/tag/v0.2.0
 [0.1.0]: https://github.com/bigwalkdoe/openeye/releases/tag/v0.1.0

@@ -13,12 +13,12 @@ workspace = true
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = { version = "3.5.4", features = ["termination"] }
-osd-audio = { version = "0.1.0", path = "../osd-audio" }
-osd-capture = { version = "0.1.0", path = "../osd-capture" }
+osd-audio = { version = "0.2.0", path = "../osd-audio" }
+osd-capture = { version = "0.2.0", path = "../osd-capture" }
 osd-command = { path = "../osd-command" }
-osd-engine = { version = "0.1.0", path = "../osd-engine" }
+osd-engine = { version = "0.2.0", path = "../osd-engine" }
 osd-input = { path = "../osd-input" }
-osd-inspect = { version = "0.1.0", path = "../osd-inspect" }
+osd-inspect = { version = "0.2.0", path = "../osd-inspect" }
 osd-overlay = { path = "../osd-overlay" }
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "sync"] }
 tracing = "0.1.45"
