@@ -3,25 +3,28 @@
 This tarball is a standalone OpenEye build for Linux (x86_64). It contains:
 
 - `openeye` — the app binary
-- `oe` — a launcher that runs the binary as its own app (`./oe doctor`, `./oe start`)
+- `oe` — a launcher that runs the binary (on Linux it runs the binary directly)
 - `openeye.desktop` / `openeye.png` — desktop entry and icon
+- `AppIcon.icns` — the macOS app icon (for reference)
+- `README.md` — this file
 - `setup-uinput.sh` — optional helper for the opt-in `/dev/uinput` input backend
 - `linux-deps.sh` — prints the system packages needed to build from source
 
 ## Run it
 
-Extract the tarball and run the binary, or use the launcher:
+Extract the tarball into an empty directory and run from there (the tarball is flat; its files land in the current directory):
 
 ```bash
 tar -xzf openeye-linux-x86_64.tar.gz
-cd openeye-linux-x86_64   # or whatever folder you extracted into
-./oe doctor               # check permissions and backends
-./oe start                # start a voice session
+./oe doctor   # permission/backend status
+./oe start    # start a voice session
 ```
+
+The binary can also be run directly: `./openeye doctor`, `./openeye start`.
 
 No installation is required. To use the desktop entry, copy `openeye.desktop` into
 `~/.local/share/applications/` and `openeye.png` into `~/.local/share/icons/hicolor/512x512/apps/`,
-then put the `openeye` binary on your `PATH`.
+and put the `openeye` binary on your `PATH`.
 
 ## API key
 
@@ -31,5 +34,5 @@ OpenEye talks to OpenAI's Realtime API with your own key. Paste it into
 
 ## Input backend
 
-By default OpenEye uses the RemoteDesktop portal on Wayland. The `/dev/uinput` backend is
-opt-in: run `./setup-uinput.sh` once to grant access, then select uinput in the app's settings.
+By default OpenEye uses the RemoteDesktop portal for input on Linux; the `/dev/uinput` backend is
+opt-in: run `./setup-uinput.sh` once (it needs sudo) and log out and back in.

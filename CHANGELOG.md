@@ -11,7 +11,7 @@ the version and date.
 
 ## [0.2.1] - 2026-12-20
 
-### Changed
+### Fixed
 - Ship an install README and a PNG icon in the Linux release tarball.
 - Correct the source `Info.plist` version and rename a stale test.
 

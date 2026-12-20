@@ -1,6 +1,6 @@
 name: Release
 
-# Pushing a tag such as v0.2.0 builds the universal app and publishes it as a GitHub release.
+# Pushing a tag such as v0.2.1 builds the universal app and publishes it as a GitHub release.
 # With the signing secrets set, the app is signed with a Developer ID and notarised; without
 # them it gets an ad hoc signature and the release notes say so.
 on:
