@@ -358,6 +358,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn menu_bar_label_matches_the_readme() {
+        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let readme = std::fs::read_to_string(crate_dir.join("../../README.md")).expect("README");
+        let status = std::fs::read_to_string(crate_dir.join("src/status_item.rs")).expect("status item");
+        let setup = std::fs::read_to_string(crate_dir.join("src/setup.rs")).expect("setup");
+        assert!(readme.contains("◉ OE"), "README must show the current menu label");
+        assert!(
+            status.contains("◉ OE") && !status.contains("◉ OSD"),
+            "status item must show the current menu label"
+        );
+        assert!(
+            setup.contains("◉ OE") && !setup.contains("◉ OSD"),
+            "setup copy must show the current menu label"
+        );
+    }
+
+    #[test]
     fn relative_paths_are_resolved_against_the_callers_folder() {
         use std::path::{Path, PathBuf};
         let base = Path::new("/work");

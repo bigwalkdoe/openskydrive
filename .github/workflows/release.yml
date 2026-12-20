@@ -153,6 +153,14 @@ jobs:
           chmod +x package/oe package/setup-uinput.sh package/linux-deps.sh
           tar -czf dist/openeye-linux-x86_64.tar.gz -C package .
           (cd dist && sha256sum openeye-linux-x86_64.tar.gz > openeye-linux-x86_64.tar.gz.sha256)
+      - name: Smoke test the download
+        # The launcher must work from the extracted tarball, not only from a source checkout.
+        run: |
+          smoke="$(mktemp -d)"
+          tar -xzf dist/openeye-linux-x86_64.tar.gz -C "$smoke"
+          "$smoke/oe" --help >/dev/null
+          (cd dist && sha256sum -c openeye-linux-x86_64.tar.gz.sha256)
+          rm -rf "$smoke"
       - name: Upload to the release
         env:
           GH_TOKEN: ${{ github.token }}

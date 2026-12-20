@@ -74,7 +74,12 @@ if [ "$platform" = Darwin ]; then
 else
     # --- Linux ---------------------------------------------------------------
     binary="$root/target/debug/openeye"
-    [ -x "$binary" ] || { echo "Run 'cargo build -p openeye' first." >&2; exit 1; }
+    if [ ! -x "$binary" ]; then
+        # A release tarball ships the binary next to this script, without target/.
+        sibling="$(cd "$(dirname "$0")" && pwd)/openeye"
+        [ -x "$sibling" ] || { echo "Run 'cargo build -p openeye' first." >&2; exit 1; }
+        binary="$sibling"
+    fi
 
     environment=()
     if [ -n "${RUST_LOG:-}" ]; then

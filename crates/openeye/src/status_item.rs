@@ -117,7 +117,7 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     let target = MenuTarget::new(mtm, actions);
     let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = item.button(mtm) {
-        button.setTitle(ns_string!("◉ OSD"));
+        button.setTitle(ns_string!("◉ OE"));
     }
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);

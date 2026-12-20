@@ -20,7 +20,7 @@ use osd_engine::realtime::ApiKey;
 const KEY_REFUSED: &str =
     "OpenAI refused that key. Check that it is copied whole and has not been revoked, then paste it again.";
 /// Said once, when setup is done.
-const READY_TEXT: &str = "It is listening now: just say what you need. Look for “◉ OSD” in the menu bar to stop it or quit.\n\nPress Escape twice at any time to stop what it is doing.";
+const READY_TEXT: &str = "It is listening now: just say what you need. Look for “◉ OE” in the menu bar to stop it or quit.\n\nPress Escape twice at any time to stop what it is doing.";
 
 /// Where a person makes an API key.
 const KEYS_PAGE: &str = "https://platform.openai.com/api-keys";
