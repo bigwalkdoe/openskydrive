@@ -9,6 +9,12 @@ the version and date.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-20
+
+### Changed
+- Ship an install README and a PNG icon in the Linux release tarball.
+- Correct the source `Info.plist` version and rename a stale test.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
@@ -135,6 +141,7 @@ you, and works the mouse and keyboard to do what you ask.
 - **The wake-word thread** no longer keeps its listener alive for good, and stops once it
   is gone (#37, thanks @GDemay).
 
-[Unreleased]: https://github.com/bigwalkdoe/openeye/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/bigwalkdoe/openeye/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/bigwalkdoe/openeye/releases/tag/v0.2.1
 [0.2.0]: https://github.com/bigwalkdoe/openeye/releases/tag/v0.2.0
 [0.1.0]: https://github.com/bigwalkdoe/openeye/releases/tag/v0.1.0
