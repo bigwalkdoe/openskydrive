@@ -3,15 +3,15 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>dev.openskydrive.app</string>
+    <string>dev.openeye.app</string>
     <key>CFBundleName</key>
-    <string>OpenSkyDrive</string>
+    <string>OpenEye</string>
     <key>CFBundleDisplayName</key>
-    <string>OpenSkyDrive</string>
+    <string>OpenEye</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleExecutable</key>
-    <string>openskydrive</string>
+    <string>openeye</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -23,8 +23,8 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>OpenSkyDrive listens to your voice so you can tell it what to do.</string>
+    <string>OpenEye listens to your voice so you can tell it what to do.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
-    <string>OpenSkyDrive listens for its name on this Mac, so that nothing is sent anywhere until you call it.</string>
+    <string>OpenEye listens for its name on this Mac, so that nothing is sent anywhere until you call it.</string>
 </dict>
 </plist>

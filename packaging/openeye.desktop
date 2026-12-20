@@ -1,12 +1,12 @@
 [Desktop Entry]
-Name=OpenSkyDrive
+Name=OpenEye
 GenericName=Voice Assistant
 Comment=Voice-first computer control
-Exec=openskydrive
-Icon=openskydrive
+Exec=openeye
+Icon=openeye
 Terminal=false
 Type=Application
 Categories=Utility;
 Keywords=voice;assistant;AI;control;
 StartupNotify=true
-MimeType=x-scheme-handler/openskydrive;
+MimeType=x-scheme-handler/openeye;
