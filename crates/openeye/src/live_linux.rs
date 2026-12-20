@@ -615,7 +615,7 @@ fn protected_frontmost_app() -> Option<String> {
 /// Refuses to go on while an app that holds secrets is frontmost.
 fn refuse_protected_app() -> Result<(), String> {
     match protected_frontmost_app() {
-        Some(app) => Err(format!("{app} is protected; OpenSkyDrive does not control or read it")),
+        Some(app) => Err(format!("{app} is protected; OpenEye does not control or read it")),
         None => Ok(()),
     }
 }
@@ -755,7 +755,7 @@ impl Conductor {
                     if !spoken.trim().is_empty() {
                         session_log::record("assistant", spoken.trim());
                         self.transcript.push("Assistant", &spoken);
-                        print_line("OpenSkyDrive", spoken.trim());
+                        print_line("OpenEye", spoken.trim());
                     }
                     if status != "completed" {
                         session_log::record("reply", &format!("ended as {status}"));

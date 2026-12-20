@@ -24,7 +24,7 @@ fn restore_token_path() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("openskydrive/portal-restore-token")
+    base.join("openeye/portal-restore-token")
 }
 
 /// Loads the saved restore token, if there is one.

@@ -159,7 +159,7 @@ fn restore_token_path() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("openskydrive/portal-restore")
+    base.join("openeye/portal-restore")
 }
 
 /// Converts the BGRx byte order PipeWire commonly uses to RGBA, in place order.

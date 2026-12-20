@@ -37,7 +37,7 @@ pub fn run(options: RunOptions) -> anyhow::Result<()> {
     let executor = if options.no_input {
         None
     } else {
-        let sink = CgSink::new().context("cannot post input; run `openskydrive doctor`")?;
+        let sink = CgSink::new().context("cannot post input; run `openeye doctor`")?;
         Some(Arc::new(Mutex::new(Executor::new(sink, geometry, ExecutorConfig::default()))))
     };
     release_input_on_interrupt(executor.clone())?;

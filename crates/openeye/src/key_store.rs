@@ -1,8 +1,8 @@
 //! The API key the app keeps for itself.
 //!
 //! On macOS the item is written and read through Security.framework; on Linux through the
-//! Secret Service API with a 0600 file fallback under `$XDG_CONFIG_HOME/openskydrive` (or
-//! `~/.config/openskydrive`). The keychain service/account flags are ignored on Linux with a
+//! Secret Service API with a 0600 file fallback under `$XDG_CONFIG_HOME/openeye` (or
+//! `~/.config/openeye`). The keychain service/account flags are ignored on Linux with a
 //! log line.
 
 #[cfg(target_os = "linux")]

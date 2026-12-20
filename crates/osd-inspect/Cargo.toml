@@ -1,6 +1,6 @@
 [package]
 name = "osd-inspect"
-description = "Reads the frontmost app's interface as text for OpenSkyDrive"
+description = "Reads the frontmost app's interface as text for OpenEye"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

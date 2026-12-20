@@ -118,7 +118,7 @@ fn build_keyboard() -> Result<VirtualDevice, InputError> {
                 format!("could not open {UINPUT_NODE}: {error}. Run `scripts/setup-uinput.sh` to allow writing to /dev/uinput.").into_boxed_str(),
             ))
         })?
-        .name("OpenSkyDrive Keyboard")
+        .name("OpenEye Keyboard")
         .with_keys(&keyset)
         .map_err(|error| {
             InputError::EventCreation(Box::leak(format!("could not create the keyboard device: {error}").into_boxed_str()))
@@ -139,7 +139,7 @@ fn build_pointer() -> Result<VirtualDevice, InputError> {
                 format!("could not open {UINPUT_NODE}: {error}. Run `scripts/setup-uinput.sh` to allow writing to /dev/uinput.").into_boxed_str(),
             ))
         })?
-        .name("OpenSkyDrive Pointer")
+        .name("OpenEye Pointer")
         .with_keys(&keyset)
         .map_err(|error| {
             InputError::EventCreation(Box::leak(format!("could not create the pointer device: {error}").into_boxed_str()))

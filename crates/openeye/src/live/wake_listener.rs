@@ -50,7 +50,7 @@ pub(super) fn ensure_access() -> anyhow::Result<()> {
     match speech::access() {
         SpeechAccess::Granted => return Ok(()),
         SpeechAccess::Denied => anyhow::bail!(
-            "Speech Recognition is turned off for OpenSkyDrive; turn it on in System Settings > Privacy & Security > Speech Recognition, or start without --wake-word"
+            "Speech Recognition is turned off for OpenEye; turn it on in System Settings > Privacy & Security > Speech Recognition, or start without --wake-word"
         ),
         SpeechAccess::NotAsked => {}
     }

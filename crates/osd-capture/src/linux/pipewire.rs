@@ -40,7 +40,7 @@ pub fn grab_frame(fd: OwnedFd, node_id: u32) -> Result<RawFrame, CaptureError> {
 
     let stream = pw::stream::StreamBox::new(
         &core,
-        "openskydrive",
+        "openeye",
         properties! {
             *pw::keys::MEDIA_TYPE => "Video",
             *pw::keys::MEDIA_CATEGORY => "Capture",

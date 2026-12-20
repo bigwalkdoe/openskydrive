@@ -147,7 +147,7 @@ pub fn clean_api_key(text: &str) -> Result<String, KeyProblem> {
 
 /// The text of the permissions dialog for what is `missing`.
 pub fn permissions_text(missing: &[Missing]) -> String {
-    let mut text = String::from("OpenSkyDrive still needs:\n\n");
+    let mut text = String::from("OpenEye still needs:\n\n");
     for item in missing {
         text.push_str("•  ");
         text.push_str(item.reason());
@@ -155,12 +155,14 @@ pub fn permissions_text(missing: &[Missing]) -> String {
     }
     if let Some(first) = missing.first() {
         text.push_str(&format!(
-            "\nOpen System Settings, turn on OpenSkyDrive under {}, then come back and choose Check Again.",
+            "\nOpen System Settings, turn on OpenEye under {}, then come back and choose Check Again.",
             first.pane_name()
         ));
     }
     if missing.contains(&Missing::ScreenRecording) {
-        text.push_str(" Screen Recording only takes effect after OpenSkyDrive is reopened: choose Reopen once it is on.");
+        text.push_str(
+            " Screen Recording only takes effect after OpenEye is reopened: choose Reopen once it is on.",
+        );
     }
     text
 }
@@ -211,7 +213,7 @@ fn install_edit_menu(mtm: MainThreadMarker, app: &NSApplication) {
     edit_item.setSubmenu(Some(&edit));
 
     let app_menu = NSMenu::new(mtm);
-    let quit = item(ns_string!("Quit OpenSkyDrive"), sel!(terminate:), ns_string!("q"));
+    let quit = item(ns_string!("Quit OpenEye"), sel!(terminate:), ns_string!("q"));
     quit.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
     app_menu.addItem(&quit);
     let app_item = NSMenuItem::new(mtm);
@@ -246,7 +248,7 @@ fn step_back(app: &NSApplication) {
 fn ask_for_key(mtm: MainThreadMarker, mut note: String) -> Option<ApiKey> {
     loop {
         let text = format!(
-            "OpenSkyDrive talks to OpenAI's realtime model with your own API key. Paste it below. It is kept in your Mac's keychain and sent only to OpenAI.{note}"
+            "OpenEye talks to OpenAI's realtime model with your own API key. Paste it below. It is kept in your Mac's keychain and sent only to OpenAI.{note}"
         );
         let dialog = alert(mtm, "Add your OpenAI API key", &text, &["Save", "Get a Key…", "Quit"]);
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(320.0, 24.0));
@@ -333,7 +335,7 @@ fn ask_for_permissions(mtm: MainThreadMarker) -> bool {
         }
         let dialog = alert(
             mtm,
-            "Let OpenSkyDrive use your Mac",
+            "Let OpenEye use your Mac",
             &permissions_text(&missing),
             &["Open System Settings", "Check Again", "Reopen", "Quit"],
         );
@@ -387,7 +389,7 @@ pub fn launch(options: OpenOptions) -> anyhow::Result<()> {
     }
     if has_asked {
         come_forward(mtm, &app);
-        alert(mtm, "OpenSkyDrive is ready", READY_TEXT, &["Start"]).runModal();
+        alert(mtm, "OpenEye is ready", READY_TEXT, &["Start"]).runModal();
     }
     step_back(&app);
 
@@ -395,7 +397,7 @@ pub fn launch(options: OpenOptions) -> anyhow::Result<()> {
     if let Err(error) = crate::live::run_with_key(start, api_key) {
         tracing::error!(error = format!("{error:#}"), "the session could not start");
         come_forward(mtm, &app);
-        alert(mtm, "OpenSkyDrive could not start", &format!("{error:#}"), &["Quit"]).runModal();
+        alert(mtm, "OpenEye could not start", &format!("{error:#}"), &["Quit"]).runModal();
     }
     Ok(())
 }
@@ -403,7 +405,7 @@ pub fn launch(options: OpenOptions) -> anyhow::Result<()> {
 /// What the person reads when a running session ends with a failure.
 pub fn failure_text(reason: &str) -> String {
     format!(
-        "The session ended: {reason}.\n\nCheck the internet connection and that the API key may use the Realtime API, then open OpenSkyDrive again. The log is in ~/Library/Logs/OpenSkyDrive."
+        "The session ended: {reason}.\n\nCheck the internet connection and that the API key may use the Realtime API, then open OpenEye again. The log is in ~/Library/Logs/OpenEye."
     )
 }
 
@@ -427,7 +429,7 @@ pub fn show_failure_dialog(reason: &str) -> anyhow::Result<()> {
     let mtm = MainThreadMarker::new().context("the dialog must be shown on the main thread")?;
     let app = NSApplication::sharedApplication(mtm);
     come_forward(mtm, &app);
-    alert(mtm, "OpenSkyDrive stopped", &failure_text(reason), &["Quit"]).runModal();
+    alert(mtm, "OpenEye stopped", &failure_text(reason), &["Quit"]).runModal();
     Ok(())
 }
 
@@ -493,7 +495,7 @@ mod tests {
     fn the_failure_text_names_the_reason_and_the_log() {
         let text = failure_text("the service closed the connection");
         assert!(text.contains("the service closed the connection."));
-        assert!(text.contains("Logs/OpenSkyDrive"));
+        assert!(text.contains("Logs/OpenEye"));
     }
 
     const READY: Readiness =
@@ -594,7 +596,7 @@ mod tests {
     fn each_single_missing_permission_is_listed_and_names_its_own_pane() {
         for item in [Missing::Accessibility, Missing::ScreenRecording, Missing::Microphone] {
             let text = permissions_text(&[item]);
-            assert!(text.starts_with("OpenSkyDrive still needs:"), "{item:?}");
+            assert!(text.starts_with("OpenEye still needs:"), "{item:?}");
             assert!(text.contains(item.reason()), "{item:?}");
             assert!(text.contains(&format!("under {}, then", item.pane_name())), "{item:?}");
             assert_eq!(text.contains("choose Reopen"), item == Missing::ScreenRecording, "{item:?}");
@@ -604,7 +606,7 @@ mod tests {
     #[test]
     fn the_permissions_text_for_an_empty_list_has_no_instructions() {
         let text = permissions_text(&[]);
-        assert_eq!(text, "OpenSkyDrive still needs:\n\n");
+        assert_eq!(text, "OpenEye still needs:\n\n");
     }
 
     #[test]

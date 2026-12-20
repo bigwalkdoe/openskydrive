@@ -66,7 +66,7 @@ pub enum InputError {
     #[error("macOS could not report the pointer position.")]
     PointerUnavailable,
     /// The frontmost app holds secrets and is never controlled or read.
-    #[error("{0} is protected; OpenSkyDrive does not control or read it.")]
+    #[error("{0} is protected; OpenEye does not control or read it.")]
     ProtectedApp(String),
     /// The session was cancelled; nothing further is executed.
     #[error("Input was cancelled.")]

@@ -53,7 +53,7 @@ pub struct Snapshot {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InspectError {
     /// Accessibility permission is missing.
-    #[error("Accessibility permission is missing. Run `openskydrive doctor --request`.")]
+    #[error("Accessibility permission is missing. Run `openeye doctor --request`.")]
     PermissionDenied,
     /// No app is frontmost.
     #[error("There is no frontmost app to inspect.")]

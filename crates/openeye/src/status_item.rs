@@ -41,7 +41,7 @@ define_class!(
     // logic beyond dropping its Rust fields. It is created and used on the main thread only.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "OpenSkyDriveMenuTarget"]
+    #[name = "OpenEyeMenuTarget"]
     #[ivars = Actions]
     struct MenuTarget;
 
@@ -121,7 +121,7 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     }
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
-    let header = menu_item(mtm, ns_string!("OpenSkyDrive is listening"), None, &target);
+    let header = menu_item(mtm, ns_string!("OpenEye is listening"), None, &target);
     header.setEnabled(false);
     menu.addItem(&header);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -135,7 +135,7 @@ pub fn install(mtm: MainThreadMarker, actions: Actions) -> StatusItem {
     update.setHidden(true);
     menu.addItem(&update);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
-    menu.addItem(&menu_item(mtm, ns_string!("Quit OpenSkyDrive"), Some(sel!(quit:)), &target));
+    menu.addItem(&menu_item(mtm, ns_string!("Quit OpenEye"), Some(sel!(quit:)), &target));
     // The menu does not retain its delegate; `StatusItem` keeps the target alive.
     menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     item.setMenu(Some(&menu));

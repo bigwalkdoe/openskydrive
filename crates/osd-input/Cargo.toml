@@ -1,6 +1,6 @@
 [package]
 name = "osd-input"
-description = "Turns OpenSkyDrive commands into macOS mouse and keyboard input"
+description = "Turns OpenEye commands into macOS mouse and keyboard input"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

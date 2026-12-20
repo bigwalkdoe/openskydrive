@@ -1,6 +1,6 @@
 [package]
 name = "osd-overlay"
-description = "The OpenSkyDrive on-screen overlay: annotations and the agent cursor"
+description = "The OpenEye on-screen overlay: annotations and the agent cursor"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

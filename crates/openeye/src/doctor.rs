@@ -58,14 +58,14 @@ pub fn report(should_request: bool) -> anyhow::Result<()> {
     for (label, is_granted, pane) in checks {
         writeln!(out, "{label}: {}", if is_granted { "granted" } else { "missing" })?;
         if !is_granted {
-            writeln!(out, "  Turn on OpenSkyDrive in System Settings > Privacy & Security > {pane}.")?;
+            writeln!(out, "  Turn on OpenEye in System Settings > Privacy & Security > {pane}.")?;
         }
     }
     let microphone = match microphone_access() {
         MicrophoneAccess::Granted => "granted",
         MicrophoneAccess::NotAsked => "not asked yet; macOS will ask when a voice session first starts",
         MicrophoneAccess::Denied => {
-            "denied\n  Turn on OpenSkyDrive in System Settings > Privacy & Security > Microphone."
+            "denied\n  Turn on OpenEye in System Settings > Privacy & Security > Microphone."
         }
     };
     writeln!(out, "Microphone (hearing you): {microphone}")?;
@@ -73,7 +73,7 @@ pub fn report(should_request: bool) -> anyhow::Result<()> {
         osd_audio::SpeechAccess::Granted => "granted",
         osd_audio::SpeechAccess::NotAsked => "not asked yet; only the wake word needs it",
         osd_audio::SpeechAccess::Denied => {
-            "denied\n  Turn on OpenSkyDrive in System Settings > Privacy & Security > Speech Recognition."
+            "denied\n  Turn on OpenEye in System Settings > Privacy & Security > Speech Recognition."
         }
     };
     writeln!(out, "Speech Recognition (the wake word, on this Mac only): {speech}")?;

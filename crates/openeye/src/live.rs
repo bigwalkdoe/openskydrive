@@ -167,11 +167,11 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     let mtm = MainThreadMarker::new().context("the session must be started on the main thread")?;
     runner::remember_usable_area(mtm);
     if !osd_capture::macos::has_capture_permission() {
-        anyhow::bail!("Screen Recording permission is missing; run `openskydrive doctor --request`");
+        anyhow::bail!("Screen Recording permission is missing; run `openeye doctor --request`");
     }
     if !options.no_audio && microphone_access() == MicrophoneAccess::Denied {
         anyhow::bail!(
-            "Microphone access is denied; turn on OpenSkyDrive in System Settings > Privacy & Security > Microphone, or pass --no-audio"
+            "Microphone access is denied; turn on OpenEye in System Settings > Privacy & Security > Microphone, or pass --no-audio"
         );
     }
 
@@ -215,7 +215,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         ),
     );
     let geometry = main_display_geometry(f64::from(width), f64::from(height));
-    let sink = CgSink::new().context("cannot post input; run `openskydrive doctor --request`")?;
+    let sink = CgSink::new().context("cannot post input; run `openeye doctor --request`")?;
     let executor = Executor::new(sink, geometry, ExecutorConfig::default());
     let cancel = executor.cancel_flag();
     let executor: SharedExecutor = Arc::new(Mutex::new(executor));
@@ -410,7 +410,7 @@ pub(crate) fn load_api_key(service: &str, account: &str) -> anyhow::Result<ApiKe
     let key = ApiKey::new(&String::from_utf8_lossy(&output.stdout));
     if !output.status.success() || key.is_empty() {
         anyhow::bail!(
-            "no OpenAI API key: open the OpenSkyDrive app to set one up, set OPENAI_API_KEY, or store one in the keychain under service `{service}`, account `{account}`"
+            "no OpenAI API key: open the OpenEye app to set one up, set OPENAI_API_KEY, or store one in the keychain under service `{service}`, account `{account}`"
         );
     }
     Ok(key)
@@ -653,7 +653,7 @@ fn protected_frontmost_app() -> Option<String> {
 /// Refuses to go on while an app that holds secrets is frontmost.
 fn refuse_protected_app() -> Result<(), String> {
     match protected_frontmost_app() {
-        Some(app) => Err(format!("{app} is protected; OpenSkyDrive does not control or read it")),
+        Some(app) => Err(format!("{app} is protected; OpenEye does not control or read it")),
         None => Ok(()),
     }
 }
@@ -809,7 +809,7 @@ impl Conductor {
                     if !spoken.trim().is_empty() {
                         session_log::record("assistant", spoken.trim());
                         self.transcript.push("Assistant", &spoken);
-                        print_line("OpenSkyDrive", spoken.trim());
+                        print_line("OpenEye", spoken.trim());
                     }
                     if status != "completed" {
                         session_log::record("reply", &format!("ended as {status}"));

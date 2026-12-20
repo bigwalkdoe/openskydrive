@@ -1,4 +1,4 @@
-//! The OpenSkyDrive command language.
+//! The OpenEye command language.
 //!
 //! The engine controls the Mac by emitting plain text, one command per line.
 //! This crate turns those lines into typed [`Command`] values. It is pure and

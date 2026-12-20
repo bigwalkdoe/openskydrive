@@ -6,7 +6,7 @@
 use security_framework::passwords::{get_generic_password, set_generic_password};
 
 /// Keychain service of the app's own item.
-pub const SERVICE: &str = "dev.openskydrive.app";
+pub const SERVICE: &str = "dev.openeye.app";
 /// Keychain account of the app's own item.
 pub const ACCOUNT: &str = "openai-api-key";
 

@@ -41,7 +41,7 @@ struct Handoff(Retained<SCContentFilter>);
 unsafe impl Send for Handoff {}
 
 /// Takes pictures of the primary display. Windows that opt out of screen sharing, such as the
-/// OpenSkyDrive overlay, do not appear in them, and neither do the windows of hidden apps.
+/// OpenEye overlay, do not appear in them, and neither do the windows of hidden apps.
 pub struct ScreenCapturer {
     configuration: Retained<SCStreamConfiguration>,
     is_hidden: HiddenApp,

@@ -18,7 +18,7 @@ fn secret_service_available() -> bool {
 }
 
 /// The config folder for the key store fallback file.
-const KEY_STORE_FOLDER: &str = "openskydrive";
+const KEY_STORE_FOLDER: &str = "openeye";
 
 /// The fallback file name.
 const KEY_STORE_FILE_NAME: &str = "openai-api-key";
@@ -115,7 +115,7 @@ mod tests {
             });
         assert_eq!(
             key_store_fallback_path().expect("key store path"),
-            expected.join("openskydrive/openai-api-key")
+            expected.join("openeye/openai-api-key")
         );
     }
 }

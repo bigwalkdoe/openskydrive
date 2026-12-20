@@ -1,6 +1,6 @@
 //! Linux key store: reads the API key from the Secret Service (org.freedesktop.secrets)
-//! with a 0600 file fallback under `$XDG_CONFIG_HOME/openskydrive/openai-api-key` (or
-//! `~/.config/openskydrive/openai-api-key`). There is no built-in Linux writer yet: paste
+//! with a 0600 file fallback under `$XDG_CONFIG_HOME/openeye/openai-api-key` (or
+//! `~/.config/openeye/openai-api-key`). There is no built-in Linux writer yet: paste
 //! the key into the file or store it in Secret Service yourself. The service and account
 //! names are used as Secret Service attributes.
 
@@ -16,7 +16,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 /// Secret Service attribute for the app's item (the macOS keychain service name).
-pub const SERVICE: &str = "dev.openskydrive.app";
+pub const SERVICE: &str = "dev.openeye.app";
 /// Secret Service attribute for the app's item (the macOS keychain account name).
 pub const ACCOUNT: &str = "openai-api-key";
 
@@ -26,7 +26,7 @@ const ATTR_SERVICE: &str = "service";
 const ATTR_ACCOUNT: &str = "account";
 
 /// The config folder for the key store fallback file.
-const FOLDER: &str = "openskydrive";
+const FOLDER: &str = "openeye";
 /// The fallback file name.
 const FILE_NAME: &str = "openai-api-key";
 
@@ -109,7 +109,7 @@ mod tests {
         let expected = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")).expect("HOME is set")
         });
-        assert_eq!(fallback_path().expect("config path"), expected.join("openskydrive/openai-api-key"));
+        assert_eq!(fallback_path().expect("config path"), expected.join("openeye/openai-api-key"));
     }
 
     #[test]

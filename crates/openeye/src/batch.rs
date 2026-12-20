@@ -195,7 +195,7 @@ fn inside(place: ScreenPoint, geometry: PictureGeometry) -> ScreenPoint {
 }
 
 /// The bundle identifier of the packaged app.
-pub const OWN_BUNDLE_ID: &str = "dev.openskydrive.app";
+pub const OWN_BUNDLE_ID: &str = "dev.openeye.app";
 
 /// True for apps whose windows are left out of the pictures the model gets: apps that hold
 /// secrets, and this app itself, so the model never sees its own drawings even when the

@@ -7,9 +7,9 @@ use serde_json::Value;
 use std::time::Duration;
 
 /// Where the latest release is described.
-const LATEST_RELEASE: &str = "https://api.github.com/repos/OpenSkyDrive/openskydrive/releases/latest";
+const LATEST_RELEASE: &str = "https://api.github.com/repos/bigwalkdoe/openeye/releases/latest";
 /// The page a person is sent to for a newer version.
-pub const RELEASES_PAGE: &str = "https://github.com/OpenSkyDrive/openskydrive/releases/latest";
+pub const RELEASES_PAGE: &str = "https://github.com/bigwalkdoe/openeye/releases/latest";
 /// A slow answer is not worth waiting for: the notice is a courtesy.
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest version text accepted from the service.
@@ -63,7 +63,7 @@ pub fn check(current: &str) -> Option<String> {
         .into();
     let mut response = agent
         .get(LATEST_RELEASE)
-        .header("User-Agent", "openskydrive")
+        .header("User-Agent", "openeye")
         .header("Accept", "application/vnd.github+json")
         .call()
         .ok()?;
@@ -109,7 +109,7 @@ mod tests {
             " 1.0.0",
             "9999999999.0.0",
             "<b>9.9.9</b>",
-            "9.9.9\nQuit OpenSkyDrive",
+            "9.9.9\nQuit OpenEye",
             "1.2.3.4.5.6.7.8.9.10.11.12.13",
         ] {
             assert_eq!(newer_version("0.1.0", tag), None, "{tag:?}");

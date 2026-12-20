@@ -1,6 +1,6 @@
 [package]
 name = "osd-audio"
-description = "Microphone capture and speaker playback for OpenSkyDrive"
+description = "Microphone capture and speaker playback for OpenEye"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

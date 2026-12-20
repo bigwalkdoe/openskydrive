@@ -115,7 +115,7 @@ enum CliCommand {
 }
 
 /// The keychain item `start` reads when none is named.
-const DEFAULT_KEYCHAIN_SERVICE: &str = "openskydrive.openai";
+const DEFAULT_KEYCHAIN_SERVICE: &str = "openeye.openai";
 /// The account of that item.
 const DEFAULT_KEYCHAIN_ACCOUNT: &str = "default";
 
@@ -349,7 +349,7 @@ fn main() -> anyhow::Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = Cli::parse();
-        anyhow::bail!("OpenSkyDrive only runs on macOS")
+        anyhow::bail!("OpenEye only runs on macOS")
     }
 }
 

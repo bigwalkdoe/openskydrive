@@ -29,7 +29,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
     let Cli { command, working_dir, .. } = cli;
     let base = working_dir.as_deref();
     let Some(command) = command else {
-        print_line("OpenSkyDrive on Linux: there is no session yet; the Linux backends are not built.");
+        print_line("OpenEye on Linux: there is no session yet; the Linux backends are not built.");
         return Ok(());
     };
     match command {
@@ -43,7 +43,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
             std::fs::write(&path, &frame.jpeg)
                 .map_err(|error| anyhow::anyhow!("could not write {}: {error}", path.display()))?;
             print_line(&format!(
-                "OpenSkyDrive: wrote a {}x{} picture to {} ({} bytes).",
+                "OpenEye: wrote a {}x{} picture to {} ({} bytes).",
                 frame.width,
                 frame.height,
                 path.display(),
@@ -264,7 +264,7 @@ fn print_line(text: &str) {
 
 /// Prints that a command is not available on Linux yet.
 fn unavailable(command: &str) -> anyhow::Result<()> {
-    print_line(&format!("OpenSkyDrive on Linux: `{command}` is not available yet."));
+    print_line(&format!("OpenEye on Linux: `{command}` is not available yet."));
     Ok(())
 }
 

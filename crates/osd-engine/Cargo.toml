@@ -1,6 +1,6 @@
 [package]
 name = "osd-engine"
-description = "The OpenSkyDrive engine: a realtime voice model that speaks and issues commands"
+description = "The OpenEye engine: a realtime voice model that speaks and issues commands"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

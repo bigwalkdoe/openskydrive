@@ -124,14 +124,14 @@ pub fn is_same_screen(before: &[u8], after: &[u8]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CaptureError {
     /// Screen Recording permission is missing.
-    #[error("Screen Recording permission is missing. Run `openskydrive doctor --request`.")]
+    #[error("Screen Recording permission is missing. Run `openeye doctor --request`.")]
     PermissionDenied,
     /// macOS reported no display to capture.
     #[error("There is no display to capture.")]
     NoDisplay,
     /// The portal denied screen capture (Linux).
     #[error(
-        "The portal denied screen capture. Run `openskydrive setup` and allow screen recording for OpenSkyDrive, then try again."
+        "The portal denied screen capture. Run `openeye setup` and allow screen recording for OpenEye, then try again."
     )]
     PortalDenied,
     /// macOS did not answer in time.
