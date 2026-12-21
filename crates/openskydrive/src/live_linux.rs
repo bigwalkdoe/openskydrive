@@ -1196,7 +1196,7 @@ impl Worker {
         turn: u64,
         capturer: &mut Option<ScreenCapturer>,
     ) -> Result<Vec<Option<(u32, u32)>>, String> {
-        const UNAVAILABLE: &str = "finding things by description is not available in this session; do not use `find`, `click on`, `move on` or `drag on` again. Take positions from `inspect` boxes instead, and use `zoom` for small targets";
+        const UNAVAILABLE: &str = "finding things by description is not available in this session; do not use `find`, `click on`, `move on` or `drag on` again. Take positions from the picture coordinates instead, and use `zoom` for small targets";
         let locator = self.locator.as_ref().ok_or(UNAVAILABLE)?;
         if locator.is_broken.load(Ordering::SeqCst) {
             return Err(UNAVAILABLE.to_owned());
