@@ -20,6 +20,7 @@ use osd_command::{AimedAction, Command, Modifiers, MouseButton, MoveTarget, Poin
 use osd_engine::locate::LocateClient;
 use osd_engine::protocol::SessionSettings;
 use osd_engine::realtime::{ApiKey, RealtimeConfig, SessionEnd};
+use osd_engine::task_desk::TaskDesk;
 use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
 use osd_input::linux::{LinuxEventSink, UinputEventSink};
 use osd_input::{EventSink, Executor, ExecutorConfig, InputError, MouseAction, PictureGeometry, ScreenPoint};
@@ -139,6 +140,13 @@ enum Work {
     Say(String),
     /// Ask for a reply to what the person said, after any picture queued before it.
     Reply,
+    /// Call a tool of an added app.
+    Tool {
+        call_id: String,
+        name: String,
+        arguments: String,
+        turn: u64,
+    },
 }
 
 /// What the conductor reacts to.
@@ -176,6 +184,10 @@ struct Shared {
     turn: AtomicU64,
     /// Set while the executor should stop what it is doing.
     cancel: Arc<AtomicBool>,
+    /// The task being worked on, and what the model was told about it.
+    task: Mutex<TaskDesk>,
+    /// When the session began; task times count from here.
+    started: Instant,
 }
 
 impl Shared {
@@ -186,6 +198,17 @@ impl Shared {
     fn send(&self, input: EngineInput) {
         // A closed channel means the session is over and the process is about to exit.
         let _ = self.inputs.send(input);
+    }
+
+    /// The task desk. A panic while it was held cannot leave it half changed in a way that
+    /// matters more than losing the task, so a poisoned lock is used as it is.
+    fn task(&self) -> MutexGuard<'_, TaskDesk> {
+        self.task.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The time since the session began, the clock of its tasks.
+    fn now(&self) -> Duration {
+        self.started.elapsed()
     }
 }
 
@@ -277,6 +300,8 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         inputs,
         turn: AtomicU64::new(0),
         cancel,
+        task: Mutex::new(TaskDesk::default()),
+        started: Instant::now(),
     });
     let (signals, signal_queue) = mpsc::channel();
 
@@ -297,12 +322,31 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         is_broken: AtomicBool::new(false),
         refusals: AtomicU32::new(0),
     });
+    // Started before the session, which offers their tools from its first message.
+    let (toolbox, tools) = match options.mcp_config.as_deref() {
+        Some(path) => {
+            let (toolbox, tools, notes) = crate::toolbox::Toolbox::start(path)?;
+            for note in &notes {
+                session_log::record("mcp", note);
+                eprintln!("openskydrive: {note}");
+            }
+            session_log::record("mcp", &format!("{} added tools", tools.len()));
+            (Some(toolbox), tools)
+        }
+        None => (None, Vec::new()),
+    };
+    let mut model_instructions = instructions::build(width, height, locator.is_some());
+    if !tools.is_empty() {
+        model_instructions.push_str(crate::toolbox::INSTRUCTIONS_NOTE);
+    }
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
         settings: SessionSettings {
-            instructions: instructions::build(width, height, locator.is_some()),
+            instructions: model_instructions,
             voice: options.voice.clone(),
+            tools,
+            is_text_only: false,
         },
         max_session: (options.session_minutes > 0.0)
             .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
@@ -325,6 +369,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         shared: Arc::clone(&shared),
         picture_width: options.picture_width,
         locator,
+        toolbox: toolbox.map(std::cell::RefCell::new),
     };
     std::thread::spawn(move || worker.run(work_queue));
     spawn_screen_watch(options.watch_seconds, Arc::clone(&shared), Arc::clone(&is_ready), work.clone());
@@ -730,10 +775,42 @@ impl Conductor {
                 EngineEvent::CallFinished { call_id, is_complete } => {
                     had_call = true;
                     let turn = self.turn_of(&call_id);
+                    // A batch from before the person spoke does not carry the task on.
+                    if expects_reply_for_call(turn, self.shared.turn()) {
+                        self.shared.task().record_act(self.shared.now());
+                    }
                     self.call_turns.remove(&call_id);
-                    // The batch's result asks for the next reply.
-                    self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    // Only the current turn's batch expects a reply; stale ones return `should_reply: false`.
+                    if expects_reply_for_call(turn, self.shared.turn()) {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
                     self.send_work(Work::Finish { call_id, turn, is_complete });
+                }
+                EngineEvent::TaskCall { call_id, name, arguments } => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    // As for a batch: only the current turn's call counts and asks for a reply.
+                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
+                    let report = if should_reply {
+                        self.shared.task().answer(&name, arguments.as_deref(), self.shared.now())
+                    } else {
+                        format!("Not done: {}.", batch::INTERRUPTED)
+                    };
+                    session_log::record(
+                        "task",
+                        &format!("{name}: {}", report.lines().next().unwrap_or_default()),
+                    );
+                    if should_reply {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
                 }
                 EngineEvent::ResponseStarted { is_cancelled } => {
                     self.set_reply_active(true);
@@ -744,6 +821,18 @@ impl Conductor {
                     // A reply requested before the interruption is cancelled as it starts;
                     // anything it still sends belongs to the turn before.
                     self.is_reply_interrupted |= is_cancelled;
+                }
+                EngineEvent::ToolCall { call_id, name, arguments } => {
+                    had_call = true;
+                    // A call that ends while an interrupted reply winds down is the turn before's.
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    if expects_reply_for_call(turn, self.shared.turn()) {
+                        // An added tool acts for the task as `act` does: it counts toward its limits.
+                        self.shared.task().record_act(self.shared.now());
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.send_work(Work::Tool { call_id, name, arguments, turn });
                 }
                 EngineEvent::CallAborted { call_id } => {
                     self.call_turns.remove(&call_id);
@@ -775,6 +864,8 @@ impl Conductor {
                     tracing::error!(message, "the service rejected the session");
                     exit_on_failure(&format!("the service rejected the session: {message}"));
                 }
+                // Counted only by the evaluations.
+                EngineEvent::Usage(_) => {}
                 EngineEvent::Error(message) => {
                     // The error may be a refused reply, which then never starts.
                     self.shared.is_reply_expected.store(false, Ordering::SeqCst);
@@ -937,6 +1028,8 @@ struct Worker {
     overlay: OverlayHandle,
     shared: Arc<Shared>,
     picture_width: u32,
+    /// The MCP servers the person added, if any.
+    toolbox: Option<std::cell::RefCell<crate::toolbox::Toolbox>>,
 }
 
 impl Worker {
@@ -973,6 +1066,18 @@ impl Worker {
                 }
                 Work::Say(text) => self.shared.send(EngineInput::Text(text)),
                 Work::Reply => self.shared.send(EngineInput::Reply),
+                Work::Tool { call_id, name, arguments, turn } => {
+                    let report = self.use_tool(&name, &arguments, turn);
+                    // Like a batch, a call from before the person spoke gets no reply of its own.
+                    let should_reply = !self.is_stale(turn);
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
+                }
                 Work::Line { call_id, line, turn } => {
                     if !calls.contains_key(&call_id) {
                         // Keys pressed before this batch began say nothing about it.
@@ -1234,6 +1339,46 @@ impl Worker {
         turn != self.shared.turn()
     }
 
+    /// Runs a call to an added app's tool, after the person's click when it reads as risky
+    /// or its app is set to ask first, and returns the report for the model.
+    fn use_tool(&self, name: &str, arguments: &str, turn: u64) -> String {
+        let Some(toolbox) = &self.toolbox else {
+            return crate::toolbox::failure("no apps were added");
+        };
+        let arguments = match crate::toolbox::parse_arguments(arguments) {
+            Ok(arguments) => arguments,
+            Err(report) => return report,
+        };
+        let should_stop = || self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst);
+        // A sound may be the person interrupting: wait to know, as a batch does between lines.
+        self.wait_while_held(turn);
+        if should_stop() {
+            return batch::INTERRUPTED.to_owned();
+        }
+        let question = toolbox.borrow().question(name, &arguments);
+        if let Some(question) = question {
+            // Linux has no confirm chip: a call that needs the person's approval cannot be
+            // asked about here, so fail closed instead of acting without their consent.
+            session_log::record("confirm", &format!("no confirmation UI for {name}: {question}"));
+            return crate::toolbox::failure(
+                "the person must confirm this call, but this platform has no confirmation chip; ask them instead",
+            );
+        }
+        // After the answer, the person may have started speaking.
+        self.wait_while_held(turn);
+        if should_stop() {
+            return batch::INTERRUPTED.to_owned();
+        }
+        session_log::record("tool", name);
+        // A stop or the person's words end the wait at once; the server is told to cancel.
+        let report = toolbox.borrow_mut().call(name, &arguments, &should_stop);
+        session_log::record("tool", &format!("{name} returned {} characters", report.chars().count()));
+        if should_stop() {
+            return format!("{} {report}", batch::INTERRUPTED);
+        }
+        report
+    }
+
     /// Takes a picture, unless an app that holds secrets is frontmost: its window must never
     /// be sent to the model. The capturer is created on first use and again after a failure.
     /// A picture of the screen once it has stopped changing after a batch, or `None` when the
@@ -1483,5 +1628,21 @@ fn cursor_target(command: &Command) -> Option<Point> {
         Command::Click { at: Some(point), .. } => Some(*point),
         Command::Drag { path, .. } => path.last().copied(),
         _ => None,
+    }
+}
+
+/// True when a finished tool call still belongs to the active turn and should ask for a reply.
+fn expects_reply_for_call(call_turn: u64, current_turn: u64) -> bool {
+    call_turn == current_turn
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_call_finished_does_not_expect_a_reply() {
+        assert!(expects_reply_for_call(4, 4));
+        assert!(!expects_reply_for_call(3, 4));
     }
 }
