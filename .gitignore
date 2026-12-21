@@ -19,8 +19,7 @@ service-account*.json
 .claude/
 CLAUDE.md
 CLAUDE.local.md
-docs/*
-!docs/superpowers/
+docs/
 .mcp.json
 
 # === OS / editors ===
@@ -76,4 +75,3 @@ logsFromLastRun.txt
 # === Design drafts ===
 assets/brand/sketches/
 assets/brand/options/
-!docs/superpowers/

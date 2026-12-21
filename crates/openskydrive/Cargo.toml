@@ -6,8 +6,21 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-[lints]
-workspace = true
+# Mirror the workspace lints here so the `unused_dependencies` allow can be
+# scoped to this crate: Cargo does not permit overriding an inherited lint
+# while `lints.workspace = true` is set. `osd-inspect` is used only by the
+# macOS-gated `runner` module, so on Linux it is an unused dependency.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "warn"
+dbg_macro = "deny"
+print_stdout = "warn"
+
+[lints.cargo]
+unused_dependencies = "allow"
 
 [dependencies]
 anyhow = "1.0.105"
