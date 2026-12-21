@@ -155,9 +155,9 @@ fn execute_command(
     if matches!(command, Command::Inspect) {
         return Err(InputError::Other("inspect is not available on Linux".into()));
     }
-    if matches!(command, Command::Open(_) | Command::Window(_)) {
+    if matches!(command, Command::Open(_) | Command::OpenAddress(_) | Command::Window(_)) {
         return Err(InputError::Other(
-            "opening apps and arranging windows is not available on Linux yet".into(),
+            "opening apps, opening web addresses and arranging windows are not available on Linux".into(),
         ));
     }
     if matches!(command, Command::Find(_) | Command::Aimed { .. }) {
