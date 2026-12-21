@@ -17,13 +17,6 @@ unwrap_used = "warn"
 dbg_macro = "deny"
 print_stdout = "warn"
 
-# Dependencies that only the macOS backend uses until the Linux backends land
-# (tasks 2 to 5) are reported as unused on Linux. Allowed workspace-wide so the
-# Linux build stays warning-free; each crate drops the allow when its backend
-# starts using the crate.
-[workspace.lints.cargo]
-unused_dependencies = "allow"
-
 [profile.release]
 lto = "thin"
 codegen-units = 4
