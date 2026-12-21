@@ -1495,10 +1495,16 @@ impl Worker {
             log.request_zoom(*point);
             return Ok(());
         }
-        if matches!(command, Command::Open(_) | Command::Window(_) | Command::Inspect) {
-            // Opening apps and arranging windows needs the frontmost app; inspect needs
-            // one that can be outlined.
-            return Err("opening apps, arranging windows and inspect are not available on Linux".to_owned());
+        if matches!(
+            command,
+            Command::Open(_) | Command::OpenAddress(_) | Command::Window(_) | Command::Inspect
+        ) {
+            // Opening apps and web addresses and arranging windows needs the frontmost app;
+            // inspect needs one that can be outlined.
+            return Err(
+                "opening apps, opening web addresses, arranging windows and inspect are not available on Linux"
+                    .to_owned(),
+            );
         }
         if let Command::Find(text) = command {
             if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
