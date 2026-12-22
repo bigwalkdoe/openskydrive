@@ -11,6 +11,7 @@ mod linux;
 mod macos;
 
 #[cfg(target_os = "linux")]
+#[allow(unused_imports)]
 pub use linux::{ACCOUNT, SERVICE, load, store};
 #[cfg(target_os = "macos")]
 pub use macos::{ACCOUNT, SERVICE, load, store};

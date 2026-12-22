@@ -20,7 +20,7 @@ use crate::session_log;
 use anyhow::Context;
 use osd_capture::{CaptureError, Region, ScreenCapturer};
 use osd_capture::{ChangeDetector, Frame};
-use osd_command::{Command, Modifiers, MouseButton, Point, parse_line};
+use osd_command::{Command, Modifiers, MouseButton, Point};
 use osd_engine::locate::LocateClient;
 use osd_engine::protocol::SessionSettings;
 use osd_engine::realtime::{ApiKey, RealtimeConfig};
@@ -167,7 +167,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     // Linux has no display configuration to read, so the picture is `picture_width`
     // pixels wide and 16:9 tall; the first capture reports the real size.
     let width = options.picture_width;
-    let height = (width * 9 / 16) as u32;
+    let height = width * 9 / 16;
 
     if !options.no_log {
         match session_log::start() {
@@ -593,7 +593,6 @@ fn is_running_on_wayland() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::live_shared::expects_reply_for_call;
 
     #[test]
@@ -610,7 +609,7 @@ mod tests {
         // must be refused rather than silently allowed.
         assert!(refuse_protected_app().is_err());
         assert_eq!(
-            refuse_protected_app().unwrap_err(),
+            refuse_protected_app().expect_err("protected app should be an error"),
             "protected-app detection is unavailable on Linux; risky actions are refused"
         );
     }
@@ -666,6 +665,7 @@ mod tests {
     }
 }
 
+#[allow(clippy::items_after_test_module)]
 impl crate::live_shared::ConfirmRisky for LinuxHooks {
     fn confirm<S: EventSink + Send + 'static, C: Capture>(
         worker: &Worker<S, Self, C>,
@@ -700,9 +700,9 @@ impl crate::live_shared::ConfirmRisky for LinuxHooks {
 fn linux_pre_execute(
     worker: &Worker<SessionSink, LinuxHooks, ScreenCapturer>,
     command: &Command,
-    turn: u64,
-    log: &mut CallLog,
-    capturer: &mut Option<ScreenCapturer>,
+    _turn: u64,
+    _log: &mut CallLog,
+    _capturer: &mut Option<ScreenCapturer>,
 ) -> Option<Result<(), String>> {
     if matches!(command, Command::Open(_) | Command::OpenAddress(_) | Command::Window(_) | Command::Inspect) {
         // Opening apps and web addresses and arranging windows needs the frontmost app;

@@ -360,6 +360,6 @@ mod tests {
         if std::env::var_os("XDG_STATE_HOME").is_none() && std::env::var_os("HOME").is_none() {
             return;
         }
-        assert!(directory().unwrap().ends_with("openskydrive"));
+        assert!(directory().expect("HOME or XDG_STATE_HOME is set").ends_with("openskydrive"));
     }
 }

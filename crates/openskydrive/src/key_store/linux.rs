@@ -12,8 +12,10 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
+
+#[allow(unused_imports)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Keychain service of the app's own item (ignored on Linux, logged once).
 pub const SERVICE: &str = "dev.openskydrive.app";
@@ -198,15 +200,21 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join(FILE_NAME);
 
-        assert!(load_file_at(&path).unwrap().is_none(), "no key stored yet");
+        assert!(load_file_at(&path).expect("load file should succeed").is_none(), "no key stored yet");
         store_file_in(&dir, "test-key-123").expect("store file key");
-        assert_eq!(load_file_at(&path).unwrap(), Some("test-key-123".to_owned()));
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(load_file_at(&path).expect("load file should succeed"), Some("test-key-123".to_owned()));
+        assert_eq!(
+            std::fs::metadata(&path).expect("metadata should succeed").permissions().mode() & 0o777,
+            0o600
+        );
 
         // An existing file with looser permissions is tightened, not left open.
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         store_file_in(&dir, "test-key-456").expect("store file key again");
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path).expect("metadata should succeed").permissions().mode() & 0o777,
+            0o600
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -106,6 +106,10 @@ impl ScreenCapturer {
         Some((cached.node_id, cached.stream_size))
     }
 
+    /// Captures the primary display and returns one frame.
+    ///
+    /// # Errors
+    /// Returns an error when the screen cannot be read or the capture fails.
     pub fn capture(&self) -> Result<Frame, CaptureError> {
         self.capture_inner(None)
     }
@@ -255,7 +259,7 @@ impl ScreenCapturer {
             tracing::debug!(streams = streams.streams().len(), "the screen cast started");
 
             if let Some(token) = streams.restore_token() {
-                crate::linux::save_restore_token(&self.restore_token_path, &token)?;
+                crate::linux::save_restore_token(&self.restore_token_path, token)?;
             }
 
             let stream = streams
@@ -402,6 +406,7 @@ pub fn save_restore_token(path: &Path, token: &str) -> Result<(), CaptureError> 
     std::fs::OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(true)
         .mode(0o600)
         .open(path)
         .map_err(|error| CaptureError::System(format!("could not open the restore token file: {error}")))?

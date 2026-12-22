@@ -18,14 +18,17 @@ use std::path::{Path, PathBuf};
 use crate::CaptureError;
 use crate::linux::RawFrame;
 
-/// How long to wait for the portal to answer before falling back.
-const PORTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long to wait for the portal to answer before falling back. The first call
+/// can show a source-selection dialog, which needs more than a moment to answer;
+/// ten seconds leaves it room without hanging the capture.
+const PORTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Opens a screencast session and reads one frame from the largest monitor.
 ///
 /// On the first call the portal shows a source-selection dialog. When that
 /// dialog cannot appear (CLI process without a desktop file), `start` hangs;
-/// after the timeout we fall back to `spectacle`.
+/// after the timeout (ten seconds, to allow for the first-run dialog) we fall
+/// back to `spectacle`.
 ///
 /// The restore token is saved, so the next call asks for the same monitor with
 /// fewer questions.
@@ -64,22 +67,52 @@ fn should_fallback_to_spectacle(error: &CaptureError) -> bool {
     !matches!(error, CaptureError::PortalDenied)
 }
 
-/// Removes a temp file when dropped, guaranteeing cleanup even on early returns.
-#[derive(Debug)]
-struct Remover(PathBuf);
-impl Drop for Remover {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+/// The directory a fallback capture writes into: private (0700), under
+/// `$XDG_RUNTIME_DIR` when that is set and absolute, else the system temp dir.
+fn private_spectacle_base() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|path| Path::new(path).is_absolute())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Creates a private directory for a fallback capture.
+///
+/// The mode is tightened to 0700 before anything is written into it, and dropping
+/// the returned guard removes the directory and everything in it, so a capture
+/// that fails (including a decode failure) leaves no file.
+fn private_spectacle_dir() -> Result<tempfile::TempDir, CaptureError> {
+    let dir =
+        tempfile::Builder::new().prefix("osd-spectacle-").tempdir_in(private_spectacle_base()).map_err(
+            |error| CaptureError::System(format!("could not create a private capture directory: {error}")),
+        )?;
+    make_private_dir(dir.path())?;
+    Ok(dir)
+}
+
+/// Tightens `path` to owner-only access (0700 on Unix). The directory is empty
+/// when this runs, so nothing is exposed before the mode is applied.
+#[cfg(unix)]
+fn make_private_dir(path: &std::path::Path) -> Result<(), CaptureError> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| CaptureError::System(format!("could not make {} private: {error}", path.display())))
+}
+
+#[cfg(not(unix))]
+fn make_private_dir(_path: &std::path::Path) -> Result<(), CaptureError> {
+    Ok(())
 }
 
 /// Fallback: capture the screen using `spectacle` (KDE's screenshot tool).
 ///
-/// Writes a full-screen JPEG to a private temp file, decodes it, and returns the
-/// RGBA pixels. This works without any portal dialog. The temp file is always
-/// removed, even when decoding fails.
+/// Writes a full-screen JPEG into a private 0700 directory under
+/// `$XDG_RUNTIME_DIR` (or the system temp directory), decodes it, and returns the
+/// RGBA pixels. This works without any portal dialog. The directory is removed on
+/// every path, including a decode failure, so no screenshot is left behind.
 pub(crate) fn spectacle_capture() -> Result<RawFrame, CaptureError> {
-    let path = private_spectacle_path();
+    let dir = private_spectacle_dir()?;
+    let path = dir.path().join("screenshot.jpg");
     // `spectacle` stays running after capturing, so wrap it in `timeout` so
     // `output()` returns once the picture has been written.
     let output = std::process::Command::new("timeout")
@@ -87,15 +120,14 @@ pub(crate) fn spectacle_capture() -> Result<RawFrame, CaptureError> {
         .output()
         .map_err(|error| CaptureError::System(format!("could not run spectacle: {error}")))?;
     // timeout exits 124 when it kills the child; that just means spectacle
-    // kept running after writing the file, which is fine.
+    // kept running after writing the file, which is fine. `dir` removes the
+    // partial file on this path too.
     if !output.status.success() && output.status.code() != Some(124) {
-        let _ = std::fs::remove_file(&path);
         return Err(CaptureError::System(format!(
             "spectacle failed: {}",
             String::from_utf8_lossy(&output.stderr)
         )));
     }
-    let _guard = Remover(path.clone());
     tracing::debug!(path = ?path, "reading spectacle JPEG");
     let img = image::ImageReader::open(&path)
         .map_err(|error| CaptureError::System(format!("could not open spectacle JPEG: {error}")))?
@@ -106,21 +138,6 @@ pub(crate) fn spectacle_capture() -> Result<RawFrame, CaptureError> {
     tracing::debug!(width, height, "decoded spectacle JPEG");
     let stride = width as usize * 4;
     Ok(RawFrame { width, height, stride, format: crate::linux::PixelFormat::Rgba, data: rgba.into_raw() })
-}
-
-/// Returns a private, unpredictable temp-file path for a spectacle capture.
-///
-/// The path lives in the temp dir and mixes the process id with a random
-/// component so two concurrent captures cannot collide and an attacker cannot
-/// guess the file name.
-fn private_spectacle_path() -> PathBuf {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    std::process::id().hash(&mut hasher);
-    std::time::SystemTime::now().hash(&mut hasher);
-    let suffix = hasher.finish();
-    std::env::temp_dir().join(format!("osd-spectacle-{suffix}.jpg"))
 }
 
 /// Opens a screencast session and reads one frame from the largest monitor.
@@ -202,8 +219,6 @@ async fn grab(token_path: &Path) -> Result<RawFrame, CaptureError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-
     #[test]
     fn portal_denial_is_not_worked_around_with_spectacle() {
         assert!(!should_fallback_to_spectacle(&CaptureError::PortalDenied));
@@ -216,38 +231,27 @@ mod tests {
     }
 
     #[test]
-    fn private_spectacle_path_is_in_the_temp_dir_and_unpredictable() {
-        let first = private_spectacle_path();
-        let second = private_spectacle_path();
-        assert!(first.starts_with(std::env::temp_dir()));
-        assert!(second.starts_with(std::env::temp_dir()));
-        assert_ne!(first, second, "two calls must not collide");
-        assert!(first.file_name().unwrap().to_string_lossy().starts_with("osd-spectacle-"));
-        assert!(first.extension().unwrap().to_string_lossy() == "jpg");
-    }
-
-    #[test]
-    fn spectacle_temp_file_is_removed_on_decode_error() {
-        let path = std::env::temp_dir().join(format!("osd-spectacle-test-{}.jpg", std::process::id()));
-        // Write a non-JPEG file so decoding fails.
-        std::fs::File::create(&path)
-            .and_then(|mut f| f.write_all(b"not a jpeg"))
-            .expect("wrote junk temp file");
-        assert!(path.exists(), "temp file should exist before the test");
-        let _ = std::fs::remove_file(&path);
-        // After cleanup, the file must be gone.
-        assert!(!path.exists(), "temp file must be removed after cleanup");
-    }
-
-    #[test]
-    fn remover_guard_deletes_file_on_drop() {
-        let dir = std::env::temp_dir();
-        let path = dir.join(format!("osd-remover-test-{}.jpg", std::process::id()));
+    fn private_spectacle_dir_is_private_and_unique() {
+        let dir = private_spectacle_dir().expect("dir");
+        assert!(dir.path().starts_with(private_spectacle_base()), "dir should be under its base");
+        #[cfg(unix)]
         {
-            let _file = std::fs::File::create(&path).expect("create temp file");
-            let _guard = Remover(path.clone());
-            assert!(path.exists());
+            use std::os::unix::fs::PermissionsExt;
+            let mode =
+                std::fs::metadata(dir.path()).expect("metadata should succeed").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "capture dir must be private");
         }
-        assert!(!path.exists(), "Remover must delete the file on drop");
+        let dir2 = private_spectacle_dir().expect("dir2");
+        assert_ne!(dir.path(), dir2.path(), "two captures must not collide");
+    }
+
+    #[test]
+    fn private_spectacle_dir_removes_contents_on_drop() {
+        let dir = private_spectacle_dir().expect("dir");
+        let probe = dir.path().join("screenshot.jpg");
+        std::fs::write(&probe, b"not a jpeg").expect("write probe");
+        assert!(probe.exists());
+        drop(dir);
+        assert!(!probe.exists(), "temp dir and its file must be removed on drop");
     }
 }

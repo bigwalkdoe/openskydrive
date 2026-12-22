@@ -30,14 +30,6 @@ fn restore_token_path() -> PathBuf {
     base.join("openskydrive/portal-restore-token")
 }
 
-/// Loads the saved restore token, if there is one.
-fn load_restore_token() -> Option<String> {
-    std::fs::read_to_string(restore_token_path())
-        .ok()
-        .map(|token| token.trim().to_owned())
-        .filter(|token| !token.is_empty())
-}
-
 /// Saves the restore token for later sessions.
 ///
 /// Written with mode 0600 so the token cannot be read by other users.
@@ -54,6 +46,7 @@ fn save_restore_token(token: &str) -> Result<(), InputError> {
     std::fs::OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(true)
         .mode(0o600)
         .open(&path)
         .map_err(|error| {
@@ -88,6 +81,7 @@ impl PointerTracker {
         self.current = point;
     }
 
+    #[allow(dead_code)] // exercised by the tracker tests
     pub(crate) fn relatively(&mut self, offset: ScreenPoint) {
         self.current = ScreenPoint { x: self.current.x + offset.x, y: self.current.y + offset.y };
     }
@@ -163,7 +157,7 @@ impl LinuxEventSink {
         if self.started {
             return Ok(());
         }
-        let runtime = self.runtime.as_ref().unwrap();
+        let runtime = self.runtime.as_ref().expect("runtime is created in `new`");
         runtime.block_on(async {
             let desktop = RemoteDesktop::new().await.map_err(|error| {
                 InputError::EventCreation(Box::leak(
@@ -415,8 +409,8 @@ impl EventSink for LinuxEventSink {
             self.session.as_ref().ok_or(InputError::EventCreation("the portal session is not ready"))?;
         let runtime = self.runtime()?;
         let (keycode, needs_shift) =
-            stroke_for_character(character).ok_or_else(|| InputError::UnmappedKey(character))?;
-        let keysym = linux_keysym_for_keycode(keycode).ok_or_else(|| InputError::UnmappedKey(character))?;
+            stroke_for_character(character).ok_or(InputError::UnmappedKey(character))?;
+        let keysym = linux_keysym_for_keycode(keycode).ok_or(InputError::UnmappedKey(character))?;
 
         if needs_shift {
             runtime.block_on(async {

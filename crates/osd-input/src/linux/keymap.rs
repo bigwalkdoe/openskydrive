@@ -4,6 +4,10 @@
 //! keysyms and shortcuts go through this table too, so the executor needs no
 //! changes. The Fn key has no Linux equivalent here and is refused.
 
+// Some helpers here are exercised by tests and are not called by the library
+// itself; the library build would otherwise flag them as dead code.
+#![allow(dead_code)]
+
 use osd_command::{Key, Modifiers, NamedKey};
 
 /// A Linux modifier key, as produced for the macOS modifier keycodes.
@@ -294,7 +298,7 @@ pub(crate) fn keysym_for_key(key: Key) -> Option<i32> {
     match key {
         Key::Char(character) => {
             let lower = character.to_ascii_lowercase();
-            plain_keycode(lower).and_then(|code| linux_keysym_for_keycode(code))
+            plain_keycode(lower).and_then(linux_keysym_for_keycode)
         }
         Key::Named(named) => {
             let keycode = match named {
@@ -312,14 +316,14 @@ pub(crate) fn keysym_for_key(key: Key) -> Option<i32> {
                 NamedKey::End => 0x77,
                 NamedKey::PageUp => 0x74,
                 NamedKey::PageDown => 0x79,
-                NamedKey::F(number) => FUNCTION_KEYCODE_FOR_F(number)?,
+                NamedKey::F(number) => function_keycode_for_f(number)?,
             };
             linux_keysym_for_keycode(keycode)
         }
     }
 }
 
-fn FUNCTION_KEYCODE_FOR_F(number: u8) -> Option<u16> {
+fn function_keycode_for_f(number: u8) -> Option<u16> {
     const FUNCTION_KEYS: [u16; 20] = [
         0x7A, 0x78, 0x63, 0x76, 0x60, 0x61, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F, 0x69, 0x6B, 0x71, 0x6A, 0x40,
         0x4F, 0x50, 0x5A,
@@ -451,7 +455,10 @@ mod tests {
     #[test]
     fn printable_ascii_maps_through_the_keysym_table() {
         for (code, ch) in [(0x00u16, 'a'), (0x12, '1'), (0x31, ' '), (0x18, '='), (0x2B, ',')] {
-            assert_eq!(char_for_keysym(linux_keysym_for_keycode(code).unwrap()), Some(ch));
+            assert_eq!(
+                char_for_keysym(linux_keysym_for_keycode(code).expect("linux keysym should exist")),
+                Some(ch)
+            );
         }
     }
 

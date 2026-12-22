@@ -1,4 +1,9 @@
 //! OpenSkyDrive: voice-first computer control for macOS.
+//!
+//! The Linux build has helpers that are test-only, reserved, or not yet wired
+//! (for example the pointer-space hook), so `dead_code` is allowed there; macOS
+//! keeps the strict lint.
+#![cfg_attr(target_os = "linux", allow(dead_code))]
 
 #[cfg(target_os = "macos")]
 mod audio_check;
@@ -75,6 +80,7 @@ fn parse_seconds(text: &str) -> Result<f64, String> {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum CliCommand {
     /// Report which macOS permissions are granted.
     Doctor {

@@ -42,9 +42,6 @@ impl PointerTracker {
     pub(crate) fn absolutely_to(&mut self, point: ScreenPoint) {
         self.current = point;
     }
-    pub(crate) fn relatively(&mut self, offset: ScreenPoint) {
-        self.current = ScreenPoint { x: self.current.x + offset.x, y: self.current.y + offset.y };
-    }
 }
 
 /// The uinput-backed event sink: a virtual keyboard and pointer in `/dev/uinput`.
@@ -250,8 +247,8 @@ impl EventSink for UinputEventSink {
 
     fn type_character(&mut self, character: char) -> Result<(), InputError> {
         let (keycode, needs_shift) =
-            stroke_for_character(character).ok_or_else(|| InputError::UnmappedKey(character))?;
-        let code = linux_event_code_for_keycode(keycode).ok_or_else(|| InputError::UnmappedKey(character))?;
+            stroke_for_character(character).ok_or(InputError::UnmappedKey(character))?;
+        let code = linux_event_code_for_keycode(keycode).ok_or(InputError::UnmappedKey(character))?;
 
         if needs_shift {
             UinputEventSink::emit(&mut self.keyboard, &[InputEvent::new(EventType::KEY.0, 42, 1)])?;
@@ -335,5 +332,15 @@ mod tests {
         assert_eq!(stroke_for_character('!'), Some((0x12, true)));
         assert_eq!(linux_event_code_for_keycode(0x12), Some(2));
         assert_eq!(stroke_for_character('é'), None);
+    }
+
+    #[test]
+    fn pointer_advertises_mouse_buttons_and_keyboard_does_not() {
+        // Regression: button events must go to the pointer device, which advertises
+        // BTN_LEFT/RIGHT/MIDDLE; the keyboard device must not.
+        assert!(pointer_button_codes().contains(&272)); // BTN_LEFT
+        assert!(pointer_button_codes().contains(&273)); // BTN_RIGHT
+        assert!(pointer_button_codes().contains(&274)); // BTN_MIDDLE
+        assert!(keyboard_codes().iter().all(|code| ![272, 273, 274].contains(code)));
     }
 }
