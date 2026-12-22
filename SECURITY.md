@@ -60,8 +60,20 @@ session running unattended, and do not run one while sensitive material is visib
   keychain access again after each update, because the signature changes.
 - On Linux (Wayland), the protected-app guard cannot yet be enforced: a PipeWire screencast
   stream cannot exclude windows, so a password manager or system password prompt that is
-  visible may appear in pictures. The app hides its overlay around each capture instead,
-  which limits but does not eliminate the risk. This gap is accepted for v1.
+  visible may appear in pictures. The app warns about this at session start (check the log
+  for the Wayland warning), hides its overlay around each capture, and refuses `open`,
+  `window`, `inspect` and typing outright, checking key rows between presses, since the
+  frontmost app cannot be verified. This limits but does not eliminate the risk: close
+  sensitive apps before starting a session. This gap is accepted for v1.
+- On Linux, physical-key takeover is watched by reading the keyboard devices under
+  `/dev/input` without grabbing them, which needs membership of the `input` group (or
+  root). Without that access the monitor cannot start (the session log says so) and
+  takeover is only caught by pointer-drift checks between commands, so a fast physical
+  key press between commands may land before it is caught. Devices are only watched when
+  they look like real hardware (a physical path and letter keys), so the assistant's own
+  injected input is never mistaken for the person; keyboards plugged in mid-session are
+  picked up by a periodic rescan. Run sessions in a controlled environment and stop the
+  session if you need to take over.
 
 ## Reporting a vulnerability
 
