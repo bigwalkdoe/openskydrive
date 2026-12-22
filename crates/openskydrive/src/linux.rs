@@ -74,7 +74,7 @@ fn run_session(options: crate::RunOptions) -> anyhow::Result<()> {
             LinuxEventSink::new(centre).context("could not open the portal input backend")?,
         ),
         InputBackend::Uinput => SessionSink::Uinput(
-            UinputEventSink::new(centre)
+            UinputEventSink::new(centre, (geometry.width as u32, geometry.height as u32))
                 .context("could not open the uinput input backend; run `scripts/setup-uinput.sh`")?,
         ),
     };

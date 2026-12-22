@@ -12,7 +12,8 @@ use crate::{EventSink, InputError, MouseAction, MouseButton, ScreenPoint};
 use ashpd::desktop::Session;
 use ashpd::desktop::remote_desktop::{
     DeviceType, KeyState, NotifyKeyboardKeysymOptions, NotifyPointerAxisOptions, NotifyPointerButtonOptions,
-    NotifyPointerMotionOptions, RemoteDesktop, SelectDevicesOptions, StartOptions,
+    NotifyPointerMotionAbsoluteOptions, NotifyPointerMotionOptions, RemoteDesktop, SelectDevicesOptions,
+    StartOptions,
 };
 use osd_command::Modifiers;
 use std::io::Write;
@@ -92,6 +93,33 @@ impl PointerTracker {
     }
 }
 
+/// Where absolute pointer positions go: the screencast stream the compositor maps
+/// them onto. Filled in from the capture side, which owns the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PointerSpace {
+    /// The PipeWire node of the screencast stream.
+    pub stream: u32,
+    /// The picture's size, in the coordinates commands use.
+    pub picture: (u32, u32),
+    /// The monitor's size, in the compositor's own pixels.
+    pub screen: (u32, u32),
+}
+
+/// A picture position in the stream's coordinate space. The picture is the screen
+/// scaled, so each axis scales by its own ratio.
+pub fn stream_position(at: ScreenPoint, space: PointerSpace) -> (f64, f64) {
+    let scale = |value: f64, picture: u32, screen: u32| {
+        if picture == 0 {
+            return value;
+        }
+        value * f64::from(screen) / f64::from(picture)
+    };
+    (
+        scale(at.x, space.picture.0, space.screen.0),
+        scale(at.y, space.picture.1, space.screen.1),
+    )
+}
+
 /// The portal-backed event sink.
 pub struct LinuxEventSink {
     desktop: Option<RemoteDesktop>,
@@ -101,6 +129,8 @@ pub struct LinuxEventSink {
     /// The async runtime used for all portal calls. Created once in `ensure_started`
     /// and reused so we never pay for a runtime per input event.
     runtime: Option<tokio::runtime::Runtime>,
+    /// The screencast stream absolute positions are mapped onto, when known.
+    pointer_space: Option<PointerSpace>,
 }
 
 impl LinuxEventSink {
@@ -121,7 +151,14 @@ impl LinuxEventSink {
             pointer: PointerTracker::new(pointer),
             started: false,
             runtime: Some(runtime),
+            pointer_space: None,
         })
+    }
+
+    /// Points the sink at the screencast stream, so moves are sent absolutely instead
+    /// of as relative deltas that acceleration and an unknown start would skew.
+    pub fn set_pointer_space(&mut self, space: Option<PointerSpace>) {
+        self.pointer_space = space;
     }
 
     /// Opens the portal, selects keyboard and pointer devices, and starts the
@@ -214,20 +251,52 @@ impl EventSink for LinuxEventSink {
         let runtime = self.runtime()?;
         match action {
             MouseAction::Move | MouseAction::Drag => {
-                let current = self.pointer.current();
-                let dx = at.x - current.x;
-                let dy = at.y - current.y;
-                if dx != 0.0 || dy != 0.0 {
-                    runtime.block_on(async {
-                        desktop
-                            .notify_pointer_motion(session, dx, dy, NotifyPointerMotionOptions::default())
-                            .await
-                            .map_err(|error| {
-                                InputError::EventCreation(Box::leak(
-                                    format!("the portal refused a pointer move: {error}").into_boxed_str(),
-                                ))
-                            })
-                    })?;
+                match self.pointer_space {
+                    // Absolute on the stream: exact whatever the start was and however
+                    // the compositor accelerates relative motion.
+                    Some(space) => {
+                        let (x, y) = stream_position(at, space);
+                        runtime.block_on(async {
+                            desktop
+                                .notify_pointer_motion_absolute(
+                                    session,
+                                    space.stream,
+                                    x,
+                                    y,
+                                    NotifyPointerMotionAbsoluteOptions::default(),
+                                )
+                                .await
+                                .map_err(|error| {
+                                    InputError::EventCreation(Box::leak(
+                                        format!("the portal refused an absolute pointer move: {error}")
+                                            .into_boxed_str(),
+                                    ))
+                                })
+                        })?;
+                    }
+                    None => {
+                        let current = self.pointer.current();
+                        let dx = at.x - current.x;
+                        let dy = at.y - current.y;
+                        if dx != 0.0 || dy != 0.0 {
+                            runtime.block_on(async {
+                                desktop
+                                    .notify_pointer_motion(
+                                        session,
+                                        dx,
+                                        dy,
+                                        NotifyPointerMotionOptions::default(),
+                                    )
+                                    .await
+                                    .map_err(|error| {
+                                        InputError::EventCreation(Box::leak(
+                                            format!("the portal refused a pointer move: {error}")
+                                                .into_boxed_str(),
+                                        ))
+                                    })
+                            })?;
+                        }
+                    }
                 }
                 self.pointer.absolutely_to(at);
             }
@@ -457,6 +526,17 @@ impl EventSink for LinuxEventSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_positions_scale_onto_the_stream() {
+        let space = PointerSpace { stream: 7, picture: (1280, 720), screen: (1920, 1080) };
+        assert_eq!(stream_position(ScreenPoint { x: 0.0, y: 0.0 }, space), (0.0, 0.0));
+        // The middle of the picture is the middle of the screen.
+        assert_eq!(stream_position(ScreenPoint { x: 640.0, y: 360.0 }, space), (960.0, 540.0));
+        // Each axis scales by its own ratio (a 16:10 screen is not the picture's 16:9).
+        let space = PointerSpace { stream: 7, picture: (1280, 800), screen: (1920, 1200) };
+        assert_eq!(stream_position(ScreenPoint { x: 1280.0, y: 800.0 }, space), (1920.0, 1200.0));
+    }
 
     #[test]
     fn the_tracker_follows_absolute_moves_and_relative_drags() {

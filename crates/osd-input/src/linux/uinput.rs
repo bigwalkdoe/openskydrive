@@ -7,12 +7,24 @@
 
 use crate::linux::keymap::{linux_event_code_for_keycode, stroke_for_character};
 use crate::{EventSink, InputError, MouseAction, MouseButton, ScreenPoint};
-use evdev::{AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode, uinput::VirtualDevice};
+use evdev::{
+    AbsInfo, AbsoluteAxisCode, AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode,
+    UinputAbsSetup, uinput::VirtualDevice,
+};
 use osd_command::Modifiers;
 use std::time::Duration;
 
 /// The node the virtual devices are created in.
 const UINPUT_NODE: &str = "/dev/uinput";
+
+/// A picture position as an absolute device position, clamped to the picture.
+pub(crate) fn absolute_position(at: ScreenPoint, picture: (u32, u32)) -> (i32, i32) {
+    let axis = |value: f64, length: u32| {
+        let max = length.saturating_sub(1);
+        (value.round().max(0.0) as u32).min(max) as i32
+    };
+    (axis(at.x, picture.0), axis(at.y, picture.1))
+}
 
 /// Tracks the pointer position the sink has sent.
 #[derive(Debug)]
@@ -40,6 +52,8 @@ pub struct UinputEventSink {
     keyboard: VirtualDevice,
     pointer: VirtualDevice,
     pointer_tracker: PointerTracker,
+    /// The picture the sink addresses; absolute positions are clamped to it.
+    picture: (u32, u32),
 }
 
 impl UinputEventSink {
@@ -48,10 +62,10 @@ impl UinputEventSink {
     /// # Errors
     /// Returns [`InputError::EventCreation`] naming the uinput backend when the
     /// device cannot be opened or created (missing permission, or no rule).
-    pub fn new(start: ScreenPoint) -> Result<Self, InputError> {
+    pub fn new(start: ScreenPoint, picture: (u32, u32)) -> Result<Self, InputError> {
         let keyboard = build_keyboard()?;
-        let pointer = build_pointer()?;
-        Ok(Self { keyboard, pointer, pointer_tracker: PointerTracker::new(start) })
+        let pointer = build_pointer(picture)?;
+        Ok(Self { keyboard, pointer, pointer_tracker: PointerTracker::new(start), picture })
     }
 
     /// Emits one or more events on a device, followed by a sync report.
@@ -103,11 +117,10 @@ fn pointer_button_codes() -> Vec<u16> {
     ] // BTN_MIDDLE
 }
 
-/// Linux relative axis codes the virtual pointer announces.
+/// Linux relative axis codes the virtual pointer announces: the wheel only, since
+/// the pointer itself is absolute.
 fn pointer_axis_codes() -> Vec<u16> {
     vec![
-        0, // REL_X
-        1, // REL_Y
         6, // REL_HWHEEL
         8,
     ] // REL_WHEEL
@@ -132,10 +145,21 @@ fn build_keyboard() -> Result<VirtualDevice, InputError> {
         })
 }
 
-fn build_pointer() -> Result<VirtualDevice, InputError> {
+fn build_pointer(picture: (u32, u32)) -> Result<VirtualDevice, InputError> {
     let keyset: AttributeSet<KeyCode> = pointer_button_codes().into_iter().map(KeyCode).collect();
     let axiset: AttributeSet<RelativeAxisCode> =
         pointer_axis_codes().into_iter().map(RelativeAxisCode).collect();
+    // Absolute axes over the picture, so a position means the same pixel the model saw,
+    // whatever the screen's real size or pointer acceleration.
+    let max = |length: u32| i32::try_from(length.saturating_sub(1)).unwrap_or(i32::MAX);
+    let x = UinputAbsSetup::new(
+        AbsoluteAxisCode::ABS_X,
+        AbsInfo::new(0, 0, max(picture.0), 0, 0, 0),
+    );
+    let y = UinputAbsSetup::new(
+        AbsoluteAxisCode::ABS_Y,
+        AbsInfo::new(0, 0, max(picture.1), 0, 0, 0),
+    );
     VirtualDevice::builder()
         .map_err(|error| {
             InputError::EventCreation(Box::leak(
@@ -144,6 +168,14 @@ fn build_pointer() -> Result<VirtualDevice, InputError> {
         })?
         .name("OpenSkyDrive Pointer")
         .with_keys(&keyset)
+        .map_err(|error| {
+            InputError::EventCreation(Box::leak(format!("could not create the pointer device: {error}").into_boxed_str()))
+        })?
+        .with_absolute_axis(&x)
+        .map_err(|error| {
+            InputError::EventCreation(Box::leak(format!("could not create the pointer device: {error}").into_boxed_str()))
+        })?
+        .with_absolute_axis(&y)
         .map_err(|error| {
             InputError::EventCreation(Box::leak(format!("could not create the pointer device: {error}").into_boxed_str()))
         })?
@@ -172,18 +204,14 @@ impl EventSink for UinputEventSink {
     ) -> Result<(), InputError> {
         match action {
             MouseAction::Move | MouseAction::Drag => {
-                let current = self.pointer_tracker.current();
-                let dx = (at.x - current.x) as i32;
-                let dy = (at.y - current.y) as i32;
-                if dx != 0 || dy != 0 {
-                    UinputEventSink::emit(
-                        &mut self.pointer,
-                        &[
-                            InputEvent::new(EventType::RELATIVE.0, 0, dx),
-                            InputEvent::new(EventType::RELATIVE.0, 1, dy),
-                        ],
-                    )?;
-                }
+                let (x, y) = absolute_position(at, self.picture);
+                UinputEventSink::emit(
+                    &mut self.pointer,
+                    &[
+                        InputEvent::new(EventType::ABSOLUTE.0, 0, x),
+                        InputEvent::new(EventType::ABSOLUTE.0, 1, y),
+                    ],
+                )?;
                 self.pointer_tracker.absolutely_to(at);
             }
             MouseAction::Down | MouseAction::Up => {
@@ -294,6 +322,18 @@ mod tests {
         for (_, code) in crate::linux::keymap::PLAIN {
             assert!(linux_event_code_for_keycode(*code).is_some(), "keycode 0x{code:x} has no Linux code");
         }
+    }
+
+    #[test]
+    fn absolute_positions_stay_inside_the_picture() {
+        let picture = (1280, 720);
+        assert_eq!(absolute_position(ScreenPoint { x: 0.0, y: 0.0 }, picture), (0, 0));
+        assert_eq!(absolute_position(ScreenPoint { x: 100.4, y: 200.6 }, picture), (100, 201));
+        // Off the picture is clamped, never sent out of the device's range.
+        assert_eq!(
+            absolute_position(ScreenPoint { x: 5000.0, y: -3.0 }, picture),
+            (1279, 0)
+        );
     }
 
     #[test]
