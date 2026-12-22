@@ -20,6 +20,7 @@ use osd_command::{AimedAction, Command, Modifiers, MouseButton, MoveTarget, Poin
 use osd_engine::locate::LocateClient;
 use osd_engine::protocol::SessionSettings;
 use osd_engine::realtime::{ApiKey, RealtimeConfig, SessionEnd};
+use osd_engine::reply_mode::SharedReplyMode;
 use osd_engine::task_desk::TaskDesk;
 use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
 use osd_input::linux::{LinuxEventSink, UinputEventSink};
@@ -560,8 +561,10 @@ fn spawn_network(
             // ahead of the notice that it ended.
             let event_signals = signals.clone();
             let mut on_event = move |event| event_signals.send(Signal::Engine(event)).is_ok();
+            let reply_mode = SharedReplyMode::default();
             let result = runtime.block_on(osd_engine::realtime::run_session(
                 config.clone(),
+                reply_mode.clone(),
                 &mut inputs,
                 &mut on_event,
             ));
@@ -866,6 +869,7 @@ impl Conductor {
                 }
                 // Counted only by the evaluations.
                 EngineEvent::Usage(_) => {}
+                EngineEvent::TranscriptionUsage(_) => {}
                 EngineEvent::Error(message) => {
                     // The error may be a refused reply, which then never starts.
                     self.shared.is_reply_expected.store(false, Ordering::SeqCst);
@@ -1216,7 +1220,8 @@ impl Worker {
         let (client, api_key) = (locator.client.clone(), locator.api_key.clone());
         let (model, wanted) = (locator.model.clone(), targets.to_vec());
         std::thread::spawn(move || {
-            let result = client.locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted);
+            let on_usage = |_: &osd_engine::cost::TextUsage| {};
+            let result = client.locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted, &on_usage);
             // The receiver is gone when the lookup was abandoned.
             let _ = sender.send(result);
         });
