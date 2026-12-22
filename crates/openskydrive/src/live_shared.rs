@@ -780,6 +780,54 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
 
 }
 
+impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> Worker<S, H, C> {
+    /// Runs a call to an added app's tool, after the person's click when it reads as risky
+    /// or its app is set to ask first, and returns the report for the model.
+    pub(crate) fn use_tool(&self, name: &str, arguments: &str, turn: u64) -> String {
+        let Some(toolbox) = &self.toolbox else {
+            return crate::toolbox::failure("no apps were added");
+        };
+        let arguments = match crate::toolbox::parse_arguments(arguments) {
+            Ok(arguments) => arguments,
+            Err(report) => return report,
+        };
+        let should_stop = || self.is_stale(turn) || H::is_shutting_down().load(Ordering::SeqCst);
+        // A sound may be the person interrupting: wait to know, as a batch does between lines.
+        self.wait_while_held(turn);
+        if should_stop() {
+            return batch::INTERRUPTED.to_owned();
+        }
+        let question = toolbox.borrow().question(name, &arguments);
+        if let Some(question) = question {
+            session_log::record("confirm", &format!("asked about {name}"));
+            let is_allowed = self.overlay.ask(&question, CONFIRM_WAIT, &should_stop);
+            session_log::record("confirm", if is_allowed { "allowed" } else { "not allowed" });
+            if should_stop() {
+                return batch::INTERRUPTED.to_owned();
+            }
+            if !is_allowed {
+                return crate::toolbox::failure(
+                    "the person did not allow this call; do not try it another way, ask them instead",
+                );
+            }
+        }
+        // After the answer, the person may have started speaking.
+        self.wait_while_held(turn);
+        if should_stop() {
+            return batch::INTERRUPTED.to_owned();
+        }
+        session_log::record("tool", name);
+        // A stop or the person's words end the wait at once; the server is told to cancel.
+        let report = toolbox.borrow_mut().call(name, &arguments, &should_stop);
+        session_log::record("tool", &format!("{name} returned {} characters", report.chars().count()));
+        if should_stop() {
+            return format!("{} {report}", batch::INTERRUPTED);
+        }
+        report
+    }
+
+}
+
 /// Platform pieces the shared session code needs.
 pub(crate) trait SessionHooks {
     /// Whether the process is shutting down.
