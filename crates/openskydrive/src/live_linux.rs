@@ -1068,6 +1068,25 @@ struct Worker {
     toolbox: Option<std::cell::RefCell<crate::toolbox::Toolbox>>,
 }
 
+/// Refuses a key chord that is risky by itself (sending, deleting and so on): Linux has
+/// no confirmation UI, so these fail closed instead of running unapproved. Plain Return
+/// and Space are left alone: the focused control cannot be read on Linux, and refusing
+/// them would stop every search and form.
+fn refuse_risky_keys(command: &Command, held: Modifiers) -> Result<(), String> {
+    let chords: &[osd_command::KeyChord] = match command {
+        Command::Press(chord) => std::slice::from_ref(chord),
+        Command::Keys { chords, .. } => chords,
+        _ => return Ok(()),
+    };
+    match chords.iter().find_map(|chord| crate::risk::risk_in_keys(chord, held)) {
+        Some(risk) => Err(format!(
+            "refused: this key step could {} and Linux cannot ask for approval",
+            risk.describe()
+        )),
+        None => Ok(()),
+    }
+}
+
 impl Worker {
     fn run(self, queue: mpsc::Receiver<Work>) {
         let mut capturer: Option<ScreenCapturer> = None;
@@ -1548,6 +1567,7 @@ impl Worker {
             // one that holds secrets, so refuse it.
             return Err("typing is refused on Linux: protected-app detection is unavailable".to_owned());
         }
+        refuse_risky_keys(command, lock(&self.executor).held_modifiers())?;
         if let Command::Find(text) = command {
             if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
                 return Err(batch::INTERRUPTED.to_owned());
@@ -1716,6 +1736,23 @@ mod tests {
             refuse_protected_app().unwrap_err(),
             "protected-app detection is unavailable on Linux; risky actions are refused"
         );
+    }
+
+    #[test]
+    fn risky_key_chords_are_refused_on_linux() {
+        let held = Modifiers::default();
+        for risky in ["cmd+return", "cmd+shift+d", "cmd+delete"] {
+            let command = Command::Press(osd_command::KeyChord::parse(risky).expect("parses"));
+            assert!(refuse_risky_keys(&command, held).is_err(), "{risky} must be refused");
+        }
+        for safe in ["return", "ctrl+c", "cmd+c"] {
+            let command = Command::Press(osd_command::KeyChord::parse(safe).expect("parses"));
+            assert!(refuse_risky_keys(&command, held).is_ok(), "{safe} must run");
+        }
+        // A held Command counts down for the keys pressed with it.
+        let held_command = Modifiers { command: true, ..Modifiers::default() };
+        let command = Command::Press(osd_command::KeyChord::parse("return").expect("parses"));
+        assert!(refuse_risky_keys(&command, held_command).is_err());
     }
 
     #[test]
