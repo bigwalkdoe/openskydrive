@@ -2817,12 +2817,12 @@ impl Worker {
                 (true, _, None) if made_queen_instead.is_some() => {
                     let piece = made_queen_instead.unwrap();
                     format!(
-                    "Dragged with `{drag}`, but the site made the pawn a queen at once, not a {}: the move on the board ends in =Q. Call again with `moves`: {} {}=Q and any reply since.",
-                    piece_word(piece),
-                    chess.borrow().recent_moves(usize::MAX),
-                    play.written().split('=').next().unwrap_or_default()
+                        "Dragged with `{drag}`, but the site made the pawn a queen at once, not a {}: the move on the board ends in =Q. Call again with `moves`: {} {}=Q and any reply since.",
+                        piece_word(piece),
+                        chess.borrow().recent_moves(usize::MAX),
+                        play.written().split('=').next().unwrap_or_default()
                     )
-                },
+                }
                 (true, _, Some(piece)) => format!(
                     "Dragged with `{drag}`: the move is made once the {} is chosen in the site's promotion picker. Click it, then call again with `moves`: {} {} and any reply since.",
                     piece_word(piece),

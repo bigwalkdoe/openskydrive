@@ -5,6 +5,13 @@
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+#[cfg(target_os = "macos")]
+pub use macos::ScreenCapturer;
+#[cfg(target_os = "linux")]
+pub use linux::ScreenCapturer;
 
 use std::time::Duration;
 
@@ -131,6 +138,11 @@ pub enum CaptureError {
     /// macOS reported no display to capture.
     #[error("There is no display to capture.")]
     NoDisplay,
+    /// The portal denied screen capture (Linux).
+    #[error(
+        "The portal denied screen capture. Run `openskydrive setup` and allow screen recording for OpenSkyDrive, then try again."
+    )]
+    PortalDenied,
     /// macOS did not answer in time.
     #[error("macOS did not return a picture in time.")]
     TimedOut,
