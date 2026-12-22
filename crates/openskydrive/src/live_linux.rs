@@ -13,7 +13,7 @@ use crate::StartOptions;
 use crate::batch::{self, CallLog};
 use crate::gate;
 use crate::live_shared::{
-    CONFIRM_WAIT, Conductor, ExecutingGuard, HEALTHY_CONNECTION, MAX_PLAYBACK_WAIT, MAX_REFUSALS, SETTLE,
+    CONFIRM_WAIT, Conductor, ExecutingGuard, Locator, Worker, HEALTHY_CONNECTION, MAX_PLAYBACK_WAIT, MAX_REFUSALS, SETTLE,
     SETTLE_POLL, Shared, Signal, WORDS_TIMEOUT, Work, cursor_target, lock, print_line, release,
     spawn_cursor_mood, spawn_network, spawn_screen_watch,
 };
@@ -497,30 +497,6 @@ impl Conductor {
 
 }
 
-/// What `find` needs to ask a vision model where things are.
-struct Locator {
-    api_key: osd_engine::realtime::ApiKey,
-    model: String,
-    /// Kept for the whole session, so only the first lookup opens a connection.
-    client: LocateClient,
-    /// Set once the service has refused the model or the key, so it is not asked again.
-    is_broken: AtomicBool,
-    /// Requests refused in a row for a reason that may lie in the request itself.
-    refusals: AtomicU32,
-}
-
-/// Executes commands and takes pictures, one thing at a time.
-struct Worker {
-    locator: Option<Locator>,
-    geometry: PictureGeometry,
-    executor: SharedExecutor,
-    overlay: OverlayHandle,
-    shared: Arc<Shared>,
-    picture_width: u32,
-    /// The MCP servers the person added, if any.
-    toolbox: Option<std::cell::RefCell<crate::toolbox::Toolbox>>,
-}
-
 /// Refuses a key chord that is risky by itself (sending, deleting and so on): Linux has
 /// no confirmation UI, so these fail closed instead of running unapproved. Plain Return
 /// and Space are left alone: the focused control cannot be read on Linux, and refusing
@@ -568,7 +544,7 @@ fn unconfirmed_risk(
     }
 }
 
-impl Worker {
+impl Worker<SessionSink> {
     fn run(self, queue: mpsc::Receiver<Work>) {
         let mut capturer: Option<ScreenCapturer> = None;
         let mut detector = ChangeDetector::default();

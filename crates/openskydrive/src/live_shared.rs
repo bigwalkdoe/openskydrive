@@ -8,6 +8,10 @@
 use crate::batch;
 use crate::gate;
 #[cfg(target_os = "macos")]
+use crate::live::ChessWatch;
+#[cfg(target_os = "macos")]
+use crate::runner;
+#[cfg(target_os = "macos")]
 use crate::live::{TAKEN_OVER, TASK_RETRY, arm_task_check, is_question, log_service_error};
 use crate::session_log;
 #[cfg(target_os = "macos")]
@@ -22,7 +26,8 @@ use osd_engine::reply_mode::SharedReplyMode;
 use osd_engine::task_desk::TaskDesk;
 use osd_engine::realtime::{RealtimeConfig, SessionEnd};
 use osd_engine::{EngineEvent, EngineInput};
-use osd_input::{EventSink, Executor};
+use osd_engine::locate::LocateClient;
+use osd_input::{EventSink, Executor, PictureGeometry};
 use osd_overlay::cursor::Signals as MoodSignals;
 use osd_overlay::{Mood, OverlayHandle};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -221,6 +226,53 @@ impl Drop for ExecutingGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
+}
+
+/// What `find` needs to ask a vision model where things are.
+pub(crate) struct Locator {
+    pub api_key: osd_engine::realtime::ApiKey,
+    pub model: String,
+    /// Where the cost of each lookup is added up.
+    #[cfg(target_os = "macos")]
+    pub meter: Arc<osd_engine::cost::Meter>,
+    /// Kept for the whole session, so only the first lookup opens a connection.
+    pub client: LocateClient,
+    /// Set once the service has refused the model or the key, so it is not asked again.
+    pub is_broken: AtomicBool,
+    /// Requests refused in a row for a reason that may lie in the request itself.
+    pub refusals: std::sync::atomic::AtomicU32,
+}
+
+/// Executes commands and takes pictures, one thing at a time.
+pub(crate) struct Worker<S: EventSink + Send + 'static> {
+    pub locator: Option<Locator>,
+    pub geometry: PictureGeometry,
+    pub executor: Arc<Mutex<Executor<S>>>,
+    pub overlay: OverlayHandle,
+    pub shared: Arc<Shared>,
+    pub picture_width: u32,
+    /// The controls the last `read` numbered, for `press #N`, `fill #N` and `pick #N`, and
+    /// the process id of the app they belong to.
+    #[cfg(target_os = "macos")]
+    pub refs: std::cell::RefCell<(runner::ReadFrom, Vec<osd_inspect::read::Ref>)>,
+    /// True from a `read` until its call's result has gone to the model: its numbers are
+    /// not usable before, by any call.
+    #[cfg(target_os = "macos")]
+    pub are_refs_pending: std::cell::Cell<bool>,
+    /// How many readings have been taken: the last one's number is that of the stored refs.
+    #[cfg(target_os = "macos")]
+    pub readings_taken: std::cell::Cell<u64>,
+    /// The grids the model has named this session, so `board:e4` needs no lookup.
+    #[cfg(target_os = "macos")]
+    pub grids: std::cell::RefCell<osd_command::grid::Grids>,
+    /// The MCP servers the person added, if any.
+    pub toolbox: Option<std::cell::RefCell<crate::toolbox::Toolbox>>,
+    /// The chess tool, unless `--no-chess-engine`; it starts Stockfish at its first use.
+    #[cfg(target_os = "macos")]
+    pub chess: Option<std::cell::RefCell<osd_chess::ChessTool>>,
+    /// The last chess move whose reply was not seen in time, to look for it at the next call.
+    #[cfg(target_os = "macos")]
+    pub chess_watch: std::cell::RefCell<Option<ChessWatch>>,
 }
 
 /// How much the cursor's sound level must change before it is drawn again.

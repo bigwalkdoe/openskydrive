@@ -18,7 +18,7 @@ use crate::doctor::{MicrophoneAccess, microphone_access};
 use crate::gate;
 use crate::reply_setting;
 use crate::live_shared::{
-    CONFIRM_WAIT, Conductor, Ending, ExecutingGuard, HEALTHY_CONNECTION, MAX_PLAYBACK_WAIT, MAX_REFUSALS, SETTLE,
+    CONFIRM_WAIT, Conductor, Ending, ExecutingGuard, Locator, Worker, HEALTHY_CONNECTION, MAX_PLAYBACK_WAIT, MAX_REFUSALS, SETTLE,
     SETTLE_POLL, Shared, Signal, WORDS_TIMEOUT, Work, cursor_target, print_line, release,
     exit_process, spawn_cursor_mood, spawn_network, spawn_screen_watch,
 };
@@ -974,46 +974,6 @@ pub(crate) fn is_question(spoken: &str) -> bool {
     tail.iter().any(|character| matches!(character, '?' | '？' | '؟'))
 }
 
-/// What `find` needs to ask a vision model where things are.
-struct Locator {
-    api_key: osd_engine::realtime::ApiKey,
-    model: String,
-    /// Where the cost of each lookup is added up.
-    meter: Arc<osd_engine::cost::Meter>,
-    /// Kept for the whole session, so only the first lookup opens a connection.
-    client: LocateClient,
-    /// Set once the service has refused the model or the key, so it is not asked again.
-    is_broken: AtomicBool,
-    /// Requests refused in a row for a reason that may lie in the request itself.
-    refusals: AtomicU32,
-}
-
-/// Executes commands and takes pictures, one thing at a time.
-struct Worker {
-    locator: Option<Locator>,
-    geometry: PictureGeometry,
-    executor: SharedExecutor,
-    overlay: OverlayHandle,
-    shared: Arc<Shared>,
-    picture_width: u32,
-    /// The controls the last `read` numbered, for `press #N`, `fill #N` and `pick #N`, and
-    /// the process id of the app they belong to.
-    refs: std::cell::RefCell<(runner::ReadFrom, Vec<osd_inspect::read::Ref>)>,
-    /// True from a `read` until its call's result has gone to the model: its numbers are
-    /// not usable before, by any call.
-    are_refs_pending: std::cell::Cell<bool>,
-    /// How many readings have been taken: the last one's number is that of the stored refs.
-    readings_taken: std::cell::Cell<u64>,
-    /// The grids the model has named this session, so `board:e4` needs no lookup.
-    grids: std::cell::RefCell<osd_command::grid::Grids>,
-    /// The MCP servers the person added, if any.
-    toolbox: Option<std::cell::RefCell<crate::toolbox::Toolbox>>,
-    /// The chess tool, unless `--no-chess-engine`; it starts Stockfish at its first use.
-    chess: Option<std::cell::RefCell<osd_chess::ChessTool>>,
-    /// The last chess move whose reply was not seen in time, to look for it at the next call.
-    chess_watch: std::cell::RefCell<Option<ChessWatch>>,
-}
-
 /// How watching the board for the opponent's reply ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchEnd {
@@ -1030,13 +990,13 @@ enum WatchEnd {
 }
 
 /// A chess move played whose reply is still to be seen: the board before it, and where.
-struct ChessWatch {
+pub(crate) struct ChessWatch {
     play: osd_chess::Play,
     board: osd_chess::board_finder::BoardBox,
     before: osd_chess::board_watch::BoardView,
 }
 
-impl Worker {
+impl Worker<CgSink> {
     fn run(self, queue: mpsc::Receiver<Work>) {
         let mut capturer: Option<ScreenCapturer> = None;
         let mut detector = ChangeDetector::default();
