@@ -307,7 +307,6 @@ label 400,280 orange id tiplabel : Click here{example}"#,
     ) + os_specific
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

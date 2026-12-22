@@ -14,12 +14,12 @@ mod gate;
 mod key_store;
 #[cfg(target_os = "macos")]
 mod live;
-#[cfg(target_os = "macos")]
-mod reply_setting;
 #[cfg(target_os = "linux")]
 mod live_linux;
 #[cfg(target_os = "linux")]
 mod live_shared;
+#[cfg(target_os = "macos")]
+mod reply_setting;
 mod risk;
 #[cfg(target_os = "macos")]
 mod runner;

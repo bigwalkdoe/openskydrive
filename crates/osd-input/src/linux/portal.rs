@@ -114,10 +114,7 @@ pub fn stream_position(at: ScreenPoint, space: PointerSpace) -> (f64, f64) {
         }
         value * f64::from(screen) / f64::from(picture)
     };
-    (
-        scale(at.x, space.picture.0, space.screen.0),
-        scale(at.y, space.picture.1, space.screen.1),
-    )
+    (scale(at.x, space.picture.0, space.screen.0), scale(at.y, space.picture.1, space.screen.1))
 }
 
 /// The portal-backed event sink.
@@ -137,10 +134,8 @@ impl LinuxEventSink {
     /// Creates the sink, connected lazily on first use. The async runtime is created once
     /// here and reused for every portal call, instead of a new runtime per event.
     pub fn new(pointer: ScreenPoint) -> Result<Self, InputError> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| {
+        let runtime =
+            tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| {
                 InputError::EventCreation(Box::leak(
                     format!("could not start the async runtime: {error}").into_boxed_str(),
                 ))
@@ -220,9 +215,7 @@ impl LinuxEventSink {
     /// Returns the async runtime created once in `ensure_started`, or an error
     /// if the portal has not been started yet.
     fn runtime(&self) -> Result<&tokio::runtime::Runtime, InputError> {
-        self.runtime.as_ref().ok_or(InputError::EventCreation(
-            "the portal runtime is not ready",
-        ))
+        self.runtime.as_ref().ok_or(InputError::EventCreation("the portal runtime is not ready"))
     }
 }
 

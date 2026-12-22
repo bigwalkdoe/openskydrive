@@ -10,24 +10,24 @@ use crate::gate;
 #[cfg(target_os = "macos")]
 use crate::live::ChessWatch;
 #[cfg(target_os = "macos")]
-use crate::runner;
-#[cfg(target_os = "macos")]
 use crate::live::{TAKEN_OVER, TASK_RETRY, arm_task_check, is_question, log_service_error};
+#[cfg(target_os = "macos")]
+use crate::runner;
 use crate::session_log;
 #[cfg(target_os = "macos")]
 use crate::task_words;
+use osd_audio::Playback;
+use osd_capture::{ChangeDetector, Frame, SettleRule, Settler};
+use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line};
+use osd_engine::locate::LocateClient;
+use osd_engine::realtime::{RealtimeConfig, SessionEnd};
+use osd_engine::reply_mode::SharedReplyMode;
 #[cfg(target_os = "macos")]
 use osd_engine::reply_mode::{self, ReplyMode};
 #[cfg(target_os = "macos")]
 use osd_engine::task_desk::Nudge;
-use osd_audio::Playback;
-use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line};
-use osd_engine::reply_mode::SharedReplyMode;
 use osd_engine::task_desk::TaskDesk;
-use osd_engine::realtime::{RealtimeConfig, SessionEnd};
 use osd_engine::{EngineEvent, EngineInput};
-use osd_capture::{ChangeDetector, Frame, SettleRule, Settler};
-use osd_engine::locate::LocateClient;
 use osd_input::{EventSink, Executor, PictureGeometry};
 use osd_overlay::cursor::Signals as MoodSignals;
 use osd_overlay::{Mood, OverlayHandle};
@@ -331,7 +331,6 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
         }
         started.elapsed()
     }
-
 }
 
 impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> Worker<S, H, C> {
@@ -557,7 +556,13 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
 }
 
 impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> Worker<S, H, C> {
-    pub(crate) fn act(&self, command: &Command, turn: u64, log: &mut batch::CallLog, linger: Duration) -> Result<(), String> {
+    pub(crate) fn act(
+        &self,
+        command: &Command,
+        turn: u64,
+        log: &mut batch::CallLog,
+        linger: Duration,
+    ) -> Result<(), String> {
         // Before the executor is locked: the question can wait for the person a while.
         let approved_at = self.confirm_if_risky(command, turn, log)?;
         if let Some(pointer) = approved_at {
@@ -617,7 +622,6 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
         log.set_expected_pointer(after);
         Ok(())
     }
-
 }
 
 impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> Worker<S, H, C> {
@@ -694,7 +698,6 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
         }
         Ok(())
     }
-
 }
 
 impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> Worker<S, H, C> {
@@ -777,7 +780,6 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
             log.record_success();
         }
     }
-
 }
 
 impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> Worker<S, H, C> {
@@ -825,7 +827,6 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
         }
         report
     }
-
 }
 
 /// Platform pieces the shared session code needs.
@@ -881,13 +882,8 @@ pub(crate) struct Locator {
 
 /// Per-platform dispatch before the shared command tail: `Some` when the platform
 /// handled the command, `None` to fall through to the shared tail.
-pub(crate) type PreExecute<S, H, C> = fn(
-    &Worker<S, H, C>,
-    &Command,
-    u64,
-    &mut batch::CallLog,
-    &mut Option<C>,
-) -> Option<Result<(), String>>;
+pub(crate) type PreExecute<S, H, C> =
+    fn(&Worker<S, H, C>, &Command, u64, &mut batch::CallLog, &mut Option<C>) -> Option<Result<(), String>>;
 
 /// Executes commands and takes pictures, one thing at a time.
 pub(crate) struct Worker<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> {
@@ -912,9 +908,9 @@ pub(crate) struct Worker<S: EventSink + Send + 'static, H: SessionHooks + Confir
     #[cfg(target_os = "macos")]
     pub grids: std::cell::RefCell<osd_command::grid::Grids>,
     /// The MCP servers the person added, if any.
-        /// Per-platform dispatch before the shared command tail.
+    /// Per-platform dispatch before the shared command tail.
     pub pre: PreExecute<S, H, C>,
-pub toolbox: Option<std::cell::RefCell<crate::toolbox::Toolbox>>,
+    pub toolbox: Option<std::cell::RefCell<crate::toolbox::Toolbox>>,
     /// The chess tool, unless `--no-chess-engine`; it starts Stockfish at its first use.
     #[cfg(target_os = "macos")]
     pub chess: Option<std::cell::RefCell<osd_chess::ChessTool>>,
@@ -1324,7 +1320,8 @@ impl Conductor {
                         #[cfg(target_os = "macos")]
                         {
                             let card = self.shared.task().card_for_renewal(self.shared.now());
-                            if let Some(context) = batch::renewal_context(self.transcript.as_context(), card) {
+                            if let Some(context) = batch::renewal_context(self.transcript.as_context(), card)
+                            {
                                 session_log::record("renewal", "handed the conversation and the task");
                                 self.shared.send(EngineInput::Context(context));
                             }
@@ -1645,12 +1642,12 @@ impl Conductor {
             // not for the assistant and the task goes on.
             gate::Step::Reply => {
                 #[cfg(target_os = "macos")]
-            self.shared.task().pause_for_sound(self.shared.now());
+                self.shared.task().pause_for_sound(self.shared.now());
                 self.ask_for_reply();
             }
             gate::Step::Interrupt { should_reply } => {
                 #[cfg(target_os = "macos")]
-            self.shared.task().pause_for_person(self.shared.now());
+                self.shared.task().pause_for_person(self.shared.now());
                 self.interrupt();
                 if should_reply {
                     self.ask_for_reply();

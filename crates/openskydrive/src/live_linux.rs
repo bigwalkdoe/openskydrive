@@ -13,9 +13,8 @@ use crate::StartOptions;
 use crate::batch::{self, CallLog};
 use crate::gate;
 use crate::live_shared::{
-    CONFIRM_WAIT, Capture, Conductor, HiddenApp, Locator, Worker, MAX_PLAYBACK_WAIT,
-    Shared, Work, lock, release,
-    spawn_cursor_mood, spawn_network, spawn_screen_watch,
+    CONFIRM_WAIT, Capture, Conductor, HiddenApp, Locator, MAX_PLAYBACK_WAIT, Shared, Work, Worker, lock,
+    release, spawn_cursor_mood, spawn_network, spawn_screen_watch,
 };
 use crate::session_log;
 use anyhow::Context;
@@ -257,7 +256,12 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         Some(start_audio(&shared, Arc::clone(&is_ready), !options.no_echo_cancellation)?)
     };
     let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
-    spawn_cursor_mood(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback), MOOD_INTERVAL);
+    spawn_cursor_mood(
+        overlay,
+        Arc::clone(&shared),
+        audio.as_ref().map(osd_audio::AudioIo::playback),
+        MOOD_INTERVAL,
+    );
 
     let locator = (!options.locator_model.trim().is_empty()).then(|| Locator {
         api_key: api_key.clone(),
@@ -295,10 +299,16 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         max_session: (options.session_minutes > 0.0)
             .then(|| Duration::from_secs_f64((options.session_minutes * 60.0).clamp(10.0, 55.0 * 60.0))),
     };
+    // Without sound every reply is written, whatever was chosen before; with sound the
+    // default is spoken (Linux has no persisted reply setting yet).
+    let initial_reply_mode = if options.no_audio {
+        osd_engine::reply_mode::ReplyMode::Text
+    } else {
+        osd_engine::reply_mode::ReplyMode::Voice
+    };
     spawn_network(
         config,
-        // No menu or model setting changes the reply mode on Linux yet.
-        osd_engine::reply_mode::SharedReplyMode::default(),
+        osd_engine::reply_mode::SharedReplyMode::new(initial_reply_mode),
         engine_inputs,
         // A scripted run has nobody to ask again, so it ends with an error instead.
         !options.exit_when_idle,
@@ -493,7 +503,6 @@ impl Conductor {
         std::thread::sleep(Duration::from_secs_f64(self.options.linger.min(600.0)));
         std::process::exit(0);
     }
-
 }
 
 /// The Linux platform hooks: no protected-app detection, so risky actions are refused.
@@ -522,10 +531,9 @@ fn refuse_risky_keys(command: &Command, held: Modifiers) -> Result<(), String> {
         _ => return Ok(()),
     };
     match chords.iter().find_map(|chord| crate::risk::risk_in_keys(chord, held)) {
-        Some(risk) => Err(format!(
-            "refused: this key step could {} and Linux cannot ask for approval",
-            risk.describe()
-        )),
+        Some(risk) => {
+            Err(format!("refused: this key step could {} and Linux cannot ask for approval", risk.describe()))
+        }
         None => Ok(()),
     }
 }
@@ -534,10 +542,7 @@ fn refuse_risky_keys(command: &Command, held: Modifiers) -> Result<(), String> {
 /// accessibility API to read the control under the pointer or the one focused, so any
 /// step that could activate a control is treated as unread and asked about; only steps
 /// that activate nothing, or whose risk is known from the key combination, are classified.
-fn unconfirmed_risk(
-    command: &Command,
-    held: Modifiers,
-) -> Option<crate::risk::Risk> {
+fn unconfirmed_risk(command: &Command, held: Modifiers) -> Option<crate::risk::Risk> {
     use crate::risk::Risk;
     let for_chord = |chord: &osd_command::KeyChord| {
         crate::risk::risk_in_keys(chord, held)
@@ -572,9 +577,8 @@ impl Capture for ScreenCapturer {
 }
 
 impl Worker<SessionSink, LinuxHooks, ScreenCapturer> {
-        worker_run!();
-
-    }
+    worker_run!();
+}
 
 /// Returns true when the session is running under a Wayland compositor.
 ///
@@ -673,7 +677,10 @@ impl crate::live_shared::ConfirmRisky for LinuxHooks {
         let Some(risk) = unconfirmed_risk(command, held) else {
             return Ok(None);
         };
-        let should_stop = || <Self as crate::live_shared::SessionHooks>::is_shutting_down().load(Ordering::SeqCst) || worker.is_stale(turn);
+        let should_stop = || {
+            <Self as crate::live_shared::SessionHooks>::is_shutting_down().load(Ordering::SeqCst)
+                || worker.is_stale(turn)
+        };
         session_log::record("confirm", &format!("asked to {}", risk.describe()));
         let is_allowed = worker.overlay.ask(&crate::risk::question(risk, None), CONFIRM_WAIT, &should_stop);
         session_log::record("confirm", if is_allowed { "allowed" } else { "not allowed" });
@@ -690,7 +697,6 @@ impl crate::live_shared::ConfirmRisky for LinuxHooks {
     }
 }
 
-
 fn linux_pre_execute(
     worker: &Worker<SessionSink, LinuxHooks, ScreenCapturer>,
     command: &Command,
@@ -698,23 +704,22 @@ fn linux_pre_execute(
     log: &mut CallLog,
     capturer: &mut Option<ScreenCapturer>,
 ) -> Option<Result<(), String>> {
-        if matches!(
-            command,
-            Command::Open(_) | Command::OpenAddress(_) | Command::Window(_) | Command::Inspect
-        ) {
-            // Opening apps and web addresses and arranging windows needs the frontmost app;
-            // inspect needs one that can be outlined.
-            return Some(Err(
-                "opening apps, opening web addresses, arranging windows and inspect are not available on Linux"
-                    .to_owned(),
-            ));
-        }
-        if matches!(command, Command::Text(_)) {
-            // Typing is a risky write action: we cannot verify the frontmost app is not
-            // one that holds secrets, so refuse it.
-            return Some(Err("typing is refused on Linux: protected-app detection is unavailable".to_owned()));
-        }
-        if let Err(error) = refuse_risky_keys(command, lock(&worker.executor).held_modifiers()) { return Some(Err(error)); }
+    if matches!(command, Command::Open(_) | Command::OpenAddress(_) | Command::Window(_) | Command::Inspect) {
+        // Opening apps and web addresses and arranging windows needs the frontmost app;
+        // inspect needs one that can be outlined.
+        return Some(Err(
+            "opening apps, opening web addresses, arranging windows and inspect are not available on Linux"
+                .to_owned(),
+        ));
+    }
+    if matches!(command, Command::Text(_)) {
+        // Typing is a risky write action: we cannot verify the frontmost app is not
+        // one that holds secrets, so refuse it.
+        return Some(Err("typing is refused on Linux: protected-app detection is unavailable".to_owned()));
+    }
+    if let Err(error) = refuse_risky_keys(command, lock(&worker.executor).held_modifiers()) {
+        return Some(Err(error));
+    }
 
     None
 }

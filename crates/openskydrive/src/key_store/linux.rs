@@ -32,19 +32,18 @@ const FILE_NAME: &str = "openai-api-key";
 
 /// Returns the config directory for the key store from explicit environment values,
 /// or `None` when the home folder is unknown.
-fn config_dir_from(xdg_config_home: Option<&std::ffi::OsStr>, home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    let base = xdg_config_home
-        .map(PathBuf::from)
-        .or_else(|| home.map(|home| PathBuf::from(home).join(".config")));
+fn config_dir_from(
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let base =
+        xdg_config_home.map(PathBuf::from).or_else(|| home.map(|home| PathBuf::from(home).join(".config")));
     base.map(|base| base.join(FOLDER))
 }
 
 /// Returns the config directory for the key store, or `None` when the home folder is unknown.
 fn config_dir() -> Option<PathBuf> {
-    config_dir_from(
-        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
+    config_dir_from(std::env::var_os("XDG_CONFIG_HOME").as_deref(), std::env::var_os("HOME").as_deref())
 }
 
 /// Returns the fallback file path, or `None` when the home folder is unknown.
@@ -183,10 +182,7 @@ mod tests {
         // Pure: explicit values, never the process environment.
         let xdg = std::ffi::OsStr::new("/xdg");
         let home = std::ffi::OsStr::new("/home/someone");
-        assert_eq!(
-            config_dir_from(Some(xdg), Some(home)),
-            Some(PathBuf::from("/xdg/openskydrive"))
-        );
+        assert_eq!(config_dir_from(Some(xdg), Some(home)), Some(PathBuf::from("/xdg/openskydrive")));
         assert_eq!(
             config_dir_from(None, Some(home)),
             Some(PathBuf::from("/home/someone/.config/openskydrive"))

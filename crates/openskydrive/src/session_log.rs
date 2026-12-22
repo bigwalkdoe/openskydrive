@@ -40,11 +40,19 @@ fn directory_in(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn directory() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
+fn directory_from(
+    xdg_state_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let base = xdg_state_home
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")));
+        .or_else(|| home.map(|home| PathBuf::from(home).join(".local/state")));
     base.map(|base| base.join("openskydrive"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn directory() -> Option<PathBuf> {
+    directory_from(std::env::var_os("XDG_STATE_HOME").as_deref(), std::env::var_os("HOME").as_deref())
 }
 
 /// Starts this session's file and removes the oldest files beyond the limit. Returns the
@@ -324,20 +332,34 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn xdg_state_home_gives_the_openskydrive_directory() {
-        let expected = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")).unwrap()
-        });
-        assert_eq!(directory().unwrap(), expected.join("openskydrive"));
+        use std::ffi::OsStr;
+        assert_eq!(
+            directory_from(Some(OsStr::new("/xdg/state")), Some(OsStr::new("/home/someone"))),
+            Some(PathBuf::from("/xdg/state/openskydrive"))
+        );
+        assert_eq!(
+            directory_from(None, Some(OsStr::new("/home/someone"))),
+            Some(PathBuf::from("/home/someone/.local/state/openskydrive"))
+        );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn no_xdg_state_home_falls_back_to_local_state() {
-        let home = std::env::var_os("HOME").unwrap();
-        let expected = PathBuf::from(&home).join(".local/state/openskydrive");
-        unsafe {
-            std::env::remove_var("XDG_STATE_HOME");
+        use std::ffi::OsStr;
+        assert_eq!(
+            directory_from(None, Some(OsStr::new("/home/someone"))),
+            Some(PathBuf::from("/home/someone/.local/state/openskydrive"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directory_reads_the_environment() {
+        // Does not mutate the process environment, so it cannot race other tests.
+        if std::env::var_os("XDG_STATE_HOME").is_none() && std::env::var_os("HOME").is_none() {
+            return;
         }
-        assert_eq!(directory().unwrap(), expected);
+        assert!(directory().unwrap().ends_with("openskydrive"));
     }
 }

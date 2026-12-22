@@ -152,14 +152,8 @@ fn build_pointer(picture: (u32, u32)) -> Result<VirtualDevice, InputError> {
     // Absolute axes over the picture, so a position means the same pixel the model saw,
     // whatever the screen's real size or pointer acceleration.
     let max = |length: u32| i32::try_from(length.saturating_sub(1)).unwrap_or(i32::MAX);
-    let x = UinputAbsSetup::new(
-        AbsoluteAxisCode::ABS_X,
-        AbsInfo::new(0, 0, max(picture.0), 0, 0, 0),
-    );
-    let y = UinputAbsSetup::new(
-        AbsoluteAxisCode::ABS_Y,
-        AbsInfo::new(0, 0, max(picture.1), 0, 0, 0),
-    );
+    let x = UinputAbsSetup::new(AbsoluteAxisCode::ABS_X, AbsInfo::new(0, 0, max(picture.0), 0, 0, 0));
+    let y = UinputAbsSetup::new(AbsoluteAxisCode::ABS_Y, AbsInfo::new(0, 0, max(picture.1), 0, 0, 0));
     VirtualDevice::builder()
         .map_err(|error| {
             InputError::EventCreation(Box::leak(
@@ -330,10 +324,7 @@ mod tests {
         assert_eq!(absolute_position(ScreenPoint { x: 0.0, y: 0.0 }, picture), (0, 0));
         assert_eq!(absolute_position(ScreenPoint { x: 100.4, y: 200.6 }, picture), (100, 201));
         // Off the picture is clamped, never sent out of the device's range.
-        assert_eq!(
-            absolute_position(ScreenPoint { x: 5000.0, y: -3.0 }, picture),
-            (1279, 0)
-        );
+        assert_eq!(absolute_position(ScreenPoint { x: 5000.0, y: -3.0 }, picture), (1279, 0));
     }
 
     #[test]

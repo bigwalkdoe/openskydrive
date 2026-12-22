@@ -68,9 +68,8 @@ impl ScreenCapturer {
     /// The portal is asked on the first picture and the restore token is kept
     /// under the state directory, so later pictures ask less.
     pub fn new(max_width: u32, is_hidden: HiddenApp) -> Result<Self, CaptureError> {
-        let runtime = tokio::runtime::Runtime::new().map_err(|error| {
-            CaptureError::System(format!("could not start the async runtime: {error}"))
-        })?;
+        let runtime = tokio::runtime::Runtime::new()
+            .map_err(|error| CaptureError::System(format!("could not start the async runtime: {error}")))?;
         Ok(Self {
             max_width: max_width.max(MIN_PICTURE_WIDTH),
             is_hidden,
@@ -194,17 +193,11 @@ impl ScreenCapturer {
         // Try the cached session first: open a new PipeWire remote on it and read
         // one frame. This avoids repeating select_sources on every capture.
         if let Some(cached) = self.cached_session.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-            let fd = self
-                .runtime
-                .block_on(async {
-                    cached
-                        .screencast
-                        .open_pipe_wire_remote(&cached.session, Default::default())
-                        .await
-                        .map_err(|error| {
-                            CaptureError::System(format!("could not open the screen cast stream: {error}"))
-                        })
-                })?;
+            let fd = self.runtime.block_on(async {
+                cached.screencast.open_pipe_wire_remote(&cached.session, Default::default()).await.map_err(
+                    |error| CaptureError::System(format!("could not open the screen cast stream: {error}")),
+                )
+            })?;
             match crate::linux::pipewire::grab_frame(fd, cached.node_id) {
                 Ok(raw) => return Ok(raw),
                 Err(error) => {
@@ -219,17 +212,15 @@ impl ScreenCapturer {
         // No usable cached session: open a full portal session, read one frame,
         // and cache the session for the next capture.
         let result = self.runtime.block_on(async {
-            let screencast = ashpd::desktop::screencast::Screencast::new()
-                .await
-                .map_err(|error| CaptureError::System(format!("could not open the screen cast portal: {error}")))?;
+            let screencast = ashpd::desktop::screencast::Screencast::new().await.map_err(|error| {
+                CaptureError::System(format!("could not open the screen cast portal: {error}"))
+            })?;
             tracing::debug!("opened the screen cast portal");
 
-            let session = screencast
-                .create_session(ashpd::desktop::CreateSessionOptions::default())
-                .await
-                .map_err(|error| {
-                    CaptureError::System(format!("could not create a screen cast session: {error}"))
-                })?;
+            let session =
+                screencast.create_session(ashpd::desktop::CreateSessionOptions::default()).await.map_err(
+                    |error| CaptureError::System(format!("could not create a screen cast session: {error}")),
+                )?;
             tracing::debug!("created a screen cast session");
 
             let token = crate::linux::load_restore_token(&self.restore_token_path)?.unwrap_or_default();
@@ -238,11 +229,7 @@ impl ScreenCapturer {
                 .set_sources(Some(ashpd::desktop::screencast::SourceType::MONITOR))
                 .set_cursor_mode(Some(ashpd::desktop::screencast::CursorMode::EMBEDDED))
                 .set_persist_mode(Some(ashpd::desktop::PersistMode::ExplicitlyRevoked));
-            let options = if token.is_empty() {
-                options
-            } else {
-                options.set_restore_token(token.as_str())
-            };
+            let options = if token.is_empty() { options } else { options.set_restore_token(token.as_str()) };
 
             let select_result = screencast
                 .select_sources(&session, options)
@@ -275,30 +262,29 @@ impl ScreenCapturer {
                 .streams()
                 .iter()
                 .max_by_key(|stream| {
-                    stream
-                        .size()
-                        .map(|(width, height)| (width * height) as u64)
-                        .unwrap_or(0)
+                    stream.size().map(|(width, height)| (width * height) as u64).unwrap_or(0)
                 })
                 .ok_or(CaptureError::NoDisplay)?;
             let node_id = stream.pipe_wire_node_id();
             let stream_size = stream.size().ok_or(CaptureError::NoDisplay)?;
             tracing::debug!(node_id, "the portal offered the largest monitor stream");
 
-            let fd: OwnedFd = screencast
-                .open_pipe_wire_remote(&session, Default::default())
-                .await
-                .map_err(|error| CaptureError::System(format!("could not open the screen cast stream: {error}")))?;
+            let fd: OwnedFd =
+                screencast.open_pipe_wire_remote(&session, Default::default()).await.map_err(|error| {
+                    CaptureError::System(format!("could not open the screen cast stream: {error}"))
+                })?;
             tracing::debug!("opened the pipewire remote");
 
             // Read one frame from the stream while the session stays open.
             let raw = crate::linux::pipewire::grab_frame(fd, node_id)?;
 
             // Cache the session for reuse on the next capture.
-            self.cached_session
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .replace(CachedSession { screencast, session, node_id, stream_size });
+            self.cached_session.lock().unwrap_or_else(|p| p.into_inner()).replace(CachedSession {
+                screencast,
+                session,
+                node_id,
+                stream_size,
+            });
             tracing::debug!(node_id, "cached the portal session for reuse");
 
             Ok::<RawFrame, CaptureError>(raw)
@@ -515,10 +501,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("restore");
         save_restore_token(&path, "token-123").expect("writing a token works");
-        let mode = std::fs::metadata(&path)
-            .expect("reading token metadata works")
-            .permissions()
-            .mode();
+        let mode = std::fs::metadata(&path).expect("reading token metadata works").permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "restore token must be 0600");
         let _ = std::fs::remove_dir_all(&dir);
     }
