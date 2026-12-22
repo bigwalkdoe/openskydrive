@@ -15,6 +15,8 @@ use ashpd::desktop::remote_desktop::{
     NotifyPointerMotionOptions, RemoteDesktop, SelectDevicesOptions, StartOptions,
 };
 use osd_command::Modifiers;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -36,6 +38,8 @@ fn load_restore_token() -> Option<String> {
 }
 
 /// Saves the restore token for later sessions.
+///
+/// Written with mode 0600 so the token cannot be read by other users.
 fn save_restore_token(token: &str) -> Result<(), InputError> {
     let path = restore_token_path();
     if let Some(parent) = path.parent() {
@@ -46,11 +50,22 @@ fn save_restore_token(token: &str) -> Result<(), InputError> {
         })?;
     }
     let token = token.to_owned();
-    std::fs::write(&path, &token).map_err(|error| {
-        InputError::EventCreation(Box::leak(
-            format!("could not save the restore token: {error}").into_boxed_str(),
-        ))
-    })
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|error| {
+            InputError::EventCreation(Box::leak(
+                format!("could not open the restore token file: {error}").into_boxed_str(),
+            ))
+        })?
+        .write_all(token.as_bytes())
+        .map_err(|error| {
+            InputError::EventCreation(Box::leak(
+                format!("could not save the restore token: {error}").into_boxed_str(),
+            ))
+        })
 }
 
 /// Tracks the pointer position the sink has sent, for `pointer_position`.
@@ -83,27 +98,40 @@ pub struct LinuxEventSink {
     session: Option<Session<RemoteDesktop>>,
     pointer: PointerTracker,
     started: bool,
+    /// The async runtime used for all portal calls. Created once in `ensure_started`
+    /// and reused so we never pay for a runtime per input event.
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl LinuxEventSink {
-    /// Creates the sink, connected lazily on first use.
+    /// Creates the sink, connected lazily on first use. The async runtime is created once
+    /// here and reused for every portal call, instead of a new runtime per event.
     pub fn new(pointer: ScreenPoint) -> Result<Self, InputError> {
-        Ok(Self { desktop: None, session: None, pointer: PointerTracker::new(pointer), started: false })
-    }
-
-    /// Opens the portal, selects keyboard and pointer devices, and starts the
-    /// session. Runs on a throwaway async runtime because [`EventSink`] is
-    /// synchronous.
-    fn ensure_started(&mut self) -> Result<(), InputError> {
-        if self.started {
-            return Ok(());
-        }
-        let runtime =
-            tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| {
                 InputError::EventCreation(Box::leak(
                     format!("could not start the async runtime: {error}").into_boxed_str(),
                 ))
             })?;
+        Ok(Self {
+            desktop: None,
+            session: None,
+            pointer: PointerTracker::new(pointer),
+            started: false,
+            runtime: Some(runtime),
+        })
+    }
+
+    /// Opens the portal, selects keyboard and pointer devices, and starts the
+    /// session. Runs on the async runtime created in `new`, reused for every
+    /// portal call instead of a new runtime per event.
+    fn ensure_started(&mut self) -> Result<(), InputError> {
+        if self.started {
+            return Ok(());
+        }
+        let runtime = self.runtime.as_ref().unwrap();
         runtime.block_on(async {
             let desktop = RemoteDesktop::new().await.map_err(|error| {
                 InputError::EventCreation(Box::leak(
@@ -152,12 +180,12 @@ impl LinuxEventSink {
         Ok(())
     }
 
-    fn runtime(&self) -> Result<tokio::runtime::Runtime, InputError> {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| {
-            InputError::EventCreation(Box::leak(
-                format!("could not start the async runtime: {error}").into_boxed_str(),
-            ))
-        })
+    /// Returns the async runtime created once in `ensure_started`, or an error
+    /// if the portal has not been started yet.
+    fn runtime(&self) -> Result<&tokio::runtime::Runtime, InputError> {
+        self.runtime.as_ref().ok_or(InputError::EventCreation(
+            "the portal runtime is not ready",
+        ))
     }
 }
 

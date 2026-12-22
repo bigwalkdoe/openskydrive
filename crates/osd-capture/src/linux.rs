@@ -11,6 +11,9 @@ use crate::{CaptureError, Frame, MIN_PICTURE_WIDTH, PixelLayout, Region, picture
 use image::RgbaImage;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops;
+use std::io::Write;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -27,6 +30,19 @@ pub type HiddenApp = fn(&str) -> bool;
 ///
 /// On Linux the picture comes from the ScreenCast portal, so the compositor asks
 /// for permission once and remembers it through the restore token.
+struct CachedSession {
+    screencast: ashpd::desktop::screencast::Screencast,
+    session: ashpd::desktop::Session<ashpd::desktop::screencast::Screencast>,
+    /// The pipe wire node id of the chosen monitor stream.
+    node_id: u32,
+}
+
+/// A portal screen capturer that reuses its session across captures.
+///
+/// The first capture opens a full portal session (dialog, source selection,
+/// stream start) and caches it. Later captures open a fresh PipeWire remote on
+/// the same session, so `select_sources` is not repeated and the person is not
+/// shown the portal dialog again.
 pub struct ScreenCapturer {
     max_width: u32,
     /// Accepted for signature parity with macOS; a screencast cannot exclude windows.
@@ -35,6 +51,12 @@ pub struct ScreenCapturer {
     restore_token_path: PathBuf,
     size: Mutex<Option<(u32, u32)>>,
     points_per_pixel: Mutex<f64>,
+    /// One async runtime, created once and reused for every portal capture,
+    /// instead of a new runtime per frame.
+    runtime: tokio::runtime::Runtime,
+    /// Cached portal session, reused for subsequent captures. `None` until the
+    /// first successful capture, and cleared when the session is revoked.
+    cached_session: Mutex<Option<CachedSession>>,
 }
 
 impl ScreenCapturer {
@@ -43,13 +65,17 @@ impl ScreenCapturer {
     /// The portal is asked on the first picture and the restore token is kept
     /// under the state directory, so later pictures ask less.
     pub fn new(max_width: u32, is_hidden: HiddenApp) -> Result<Self, CaptureError> {
-        let _ = is_hidden;
+        let runtime = tokio::runtime::Runtime::new().map_err(|error| {
+            CaptureError::System(format!("could not start the async runtime: {error}"))
+        })?;
         Ok(Self {
             max_width: max_width.max(MIN_PICTURE_WIDTH),
             is_hidden,
             restore_token_path: restore_token_path(),
             size: Mutex::new(None),
             points_per_pixel: Mutex::new(1.0),
+            runtime,
+            cached_session: Mutex::new(None),
         })
     }
 
@@ -82,7 +108,7 @@ impl ScreenCapturer {
     }
 
     fn capture_inner(&self, region: Option<Region>) -> Result<Frame, CaptureError> {
-        let raw = portal::grab_frame(&self.restore_token_path)?;
+        let raw = self.grab_frame_cached()?;
         let rgba = raw.format.to_rgba(raw.width, raw.height, raw.stride, &raw.data)?;
         tracing::debug!(
             width = raw.width,
@@ -142,6 +168,141 @@ impl ScreenCapturer {
         *self.lock_size_mut() = Some((picture_width, picture_height));
         *self.lock_points_mut() = raw.width as f64 / picture_width as f64;
         Ok(Frame { jpeg, width: picture_width, height: picture_height, thumbnail })
+    }
+
+    /// Reads one frame, reusing a cached portal session when one exists.
+    ///
+    /// The first call opens a full portal session (dialog, source selection,
+    /// stream start) and caches it. Later calls open a fresh PipeWire remote on
+    /// the same session and read one frame, so `select_sources` is not repeated
+    /// and the person is not shown the portal dialog again. If the cached
+    /// session is revoked, it is discarded and a fresh one is opened. An
+    /// explicit portal denial is respected: we never fall back to spectacle.
+    fn grab_frame_cached(&self) -> Result<RawFrame, CaptureError> {
+        // Try the cached session first: open a new PipeWire remote on it and read
+        // one frame. This avoids repeating select_sources on every capture.
+        if let Some(cached) = self.cached_session.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            let fd = self
+                .runtime
+                .block_on(async {
+                    cached
+                        .screencast
+                        .open_pipe_wire_remote(&cached.session, Default::default())
+                        .await
+                        .map_err(|error| {
+                            CaptureError::System(format!("could not open the screen cast stream: {error}"))
+                        })
+                })?;
+            match crate::linux::pipewire::grab_frame(fd, cached.node_id) {
+                Ok(raw) => return Ok(raw),
+                Err(error) => {
+                    // The session may have been revoked: drop the cache and retry
+                    // from scratch below.
+                    tracing::debug!(%error, "cached portal session is stale, reopening");
+                    self.cached_session.lock().unwrap_or_else(|p| p.into_inner()).take();
+                }
+            }
+        }
+
+        // No usable cached session: open a full portal session, read one frame,
+        // and cache the session for the next capture.
+        let result = self.runtime.block_on(async {
+            let screencast = ashpd::desktop::screencast::Screencast::new()
+                .await
+                .map_err(|error| CaptureError::System(format!("could not open the screen cast portal: {error}")))?;
+            tracing::debug!("opened the screen cast portal");
+
+            let session = screencast
+                .create_session(ashpd::desktop::CreateSessionOptions::default())
+                .await
+                .map_err(|error| {
+                    CaptureError::System(format!("could not create a screen cast session: {error}"))
+                })?;
+            tracing::debug!("created a screen cast session");
+
+            let token = crate::linux::load_restore_token(&self.restore_token_path)?.unwrap_or_default();
+            let options = ashpd::desktop::screencast::SelectSourcesOptions::default()
+                .set_multiple(Some(false))
+                .set_sources(Some(ashpd::desktop::screencast::SourceType::MONITOR))
+                .set_cursor_mode(Some(ashpd::desktop::screencast::CursorMode::EMBEDDED))
+                .set_persist_mode(Some(ashpd::desktop::PersistMode::ExplicitlyRevoked));
+            let options = if token.is_empty() {
+                options
+            } else {
+                options.set_restore_token(token.as_str())
+            };
+
+            let select_result = screencast
+                .select_sources(&session, options)
+                .await
+                .map_err(|error| CaptureError::System(format!("could not ask for a screen cast: {error}")))?
+                .response();
+
+            match select_result {
+                Ok(_) => tracing::debug!("the portal granted a screen cast source"),
+                Err(_) => {
+                    // An explicit denial must not be worked around: fall through to
+                    // spectacle fallback below.
+                    return Err(CaptureError::PortalDenied);
+                }
+            }
+
+            let streams = screencast
+                .start(&session, None, ashpd::desktop::screencast::StartCastOptions::default())
+                .await
+                .map_err(|error| CaptureError::System(format!("could not start the screen cast: {error}")))?
+                .response()
+                .map_err(|_| CaptureError::PortalDenied)?;
+            tracing::debug!(streams = streams.streams().len(), "the screen cast started");
+
+            if let Some(token) = streams.restore_token() {
+                crate::linux::save_restore_token(&self.restore_token_path, &token)?;
+            }
+
+            let stream = streams
+                .streams()
+                .iter()
+                .max_by_key(|stream| {
+                    stream
+                        .size()
+                        .map(|(width, height)| (width * height) as u64)
+                        .unwrap_or(0)
+                })
+                .ok_or(CaptureError::NoDisplay)?;
+            let node_id = stream.pipe_wire_node_id();
+            tracing::debug!(node_id, "the portal offered the largest monitor stream");
+
+            let fd: OwnedFd = screencast
+                .open_pipe_wire_remote(&session, Default::default())
+                .await
+                .map_err(|error| CaptureError::System(format!("could not open the screen cast stream: {error}")))?;
+            tracing::debug!("opened the pipewire remote");
+
+            // Read one frame from the stream while the session stays open.
+            let raw = crate::linux::pipewire::grab_frame(fd, node_id)?;
+
+            // Cache the session for reuse on the next capture.
+            self.cached_session
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .replace(CachedSession { screencast, session, node_id });
+            tracing::debug!(node_id, "cached the portal session for reuse");
+
+            Ok::<RawFrame, CaptureError>(raw)
+        });
+
+        match result {
+            Ok(raw) => Ok(raw),
+            Err(CaptureError::PortalDenied) => {
+                // Respect the denial: do not fall back to spectacle.
+                Err(CaptureError::PortalDenied)
+            }
+            Err(_error) => {
+                // Transient failure: fall back to spectacle.
+                tracing::debug!("portal capture failed, falling back to spectacle");
+                portal::spectacle_capture()
+            }
+        }
     }
 
     fn lock_size_mut(&self) -> std::sync::MutexGuard<'_, Option<(u32, u32)>> {
@@ -239,7 +400,13 @@ pub fn matches_monitor(
 /// # Errors
 /// Returns an error when the file cannot be written.
 pub fn save_restore_token(path: &Path, token: &str) -> Result<(), CaptureError> {
-    std::fs::write(path, token)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| CaptureError::System(format!("could not open the restore token file: {error}")))?
+        .write_all(token.as_bytes())
         .map_err(|error| CaptureError::System(format!("could not save the restore token: {error}")))
 }
 
@@ -327,6 +494,21 @@ impl PixelFormat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn restore_token_is_written_with_0600_permissions() {
+        let dir = std::env::temp_dir().join(format!("osd-token-perms-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("restore");
+        save_restore_token(&path, "token-123").expect("writing a token works");
+        let mode = std::fs::metadata(&path)
+            .expect("reading token metadata works")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "restore token must be 0600");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn bgrx_to_rgba_swaps_channels() {

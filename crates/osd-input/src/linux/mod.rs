@@ -8,9 +8,11 @@
 
 pub mod frontmost;
 pub mod keymap;
+pub mod physical;
 pub mod portal;
 pub mod uinput;
 
+pub use physical::{PhysicalInputMonitor, monitor_physical_input};
 pub use portal::LinuxEventSink;
 pub use uinput::UinputEventSink;
 

@@ -25,7 +25,9 @@ const KEY_GAP: Duration = osd_input::KEY_GAP;
 /// # Errors
 /// Returns an error only when writing the message to standard output fails.
 pub fn run(cli: Cli) -> anyhow::Result<()> {
-    let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
     let Cli { command, working_dir, .. } = cli;
     let base = working_dir.as_deref();
     let Some(command) = command else {

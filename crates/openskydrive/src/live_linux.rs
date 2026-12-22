@@ -23,7 +23,7 @@ use osd_engine::realtime::{ApiKey, RealtimeConfig, SessionEnd};
 use osd_engine::reply_mode::SharedReplyMode;
 use osd_engine::task_desk::TaskDesk;
 use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
-use osd_input::linux::{LinuxEventSink, UinputEventSink};
+use osd_input::linux::{LinuxEventSink, UinputEventSink, monitor_physical_input};
 use osd_input::{EventSink, Executor, ExecutorConfig, InputError, MouseAction, PictureGeometry, ScreenPoint};
 use osd_overlay::cursor::Signals as MoodSignals;
 use osd_overlay::{Mood, OverlayHandle, install};
@@ -241,6 +241,17 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         anyhow::bail!("--say starts a request at once, so it cannot be used with --wake-word");
     }
 
+    // On Wayland the protected-app guard cannot be enforced: a PipeWire screencast
+    // stream cannot exclude windows, so a password manager or system password prompt
+    // that is visible may appear in pictures. Warn the person once at session start.
+    if is_running_on_wayland() {
+        tracing::warn!(
+            "running on Wayland: protected-app detection is unavailable, so a password \
+             manager or system password prompt that is visible may appear in pictures. \
+             Close sensitive apps before starting a session."
+        );
+    }
+
     // Linux has no display configuration to read, so the picture is `picture_width`
     // pixels wide and 16:9 tall; the first capture reports the real size.
     let width = options.picture_width;
@@ -305,6 +316,25 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         started: Instant::now(),
     });
     let (signals, signal_queue) = mpsc::channel();
+
+    // Watches the person's own key presses without grabbing anything, so a takeover
+    // ends a running batch. Held until the app exits: the watcher stops when dropped.
+    let _key_monitor = monitor_physical_input({
+        let shared = Arc::clone(&shared);
+        move || {
+            shared.has_person_typed.store(true, Ordering::SeqCst);
+            if shared.is_executing.load(Ordering::SeqCst) {
+                shared.cancel.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    if _key_monitor.is_none() {
+        session_log::record("error", "the physical input monitor could not start");
+        tracing::warn!(
+            "the physical input monitor could not start (no readable device in /dev/input; \
+             the input group is needed); typing will not end a running batch"
+        );
+    }
 
     let is_ready = Arc::new(AtomicBool::new(false));
     // The streams stop when dropped, so they are held until the app exits.
@@ -661,11 +691,13 @@ fn protected_frontmost_app() -> Option<String> {
 }
 
 /// Refuses to go on while an app that holds secrets is frontmost.
+///
+/// Linux has no accessibility API to detect the frontmost app, so we cannot
+/// verify that an app holding secrets is not frontmost. Fail closed: refuse
+/// every risky action rather than silently allowing it. Screen capture is a
+/// separate, documented limitation (see SECURITY.md).
 fn refuse_protected_app() -> Result<(), String> {
-    match protected_frontmost_app() {
-        Some(app) => Err(format!("{app} is protected; OpenSkyDrive does not control or read it")),
-        None => Ok(()),
-    }
+    Err("protected-app detection is unavailable on Linux; risky actions are refused".to_owned())
 }
 
 /// Reacts to the model's events.
@@ -1511,6 +1543,11 @@ impl Worker {
                     .to_owned(),
             );
         }
+        if matches!(command, Command::Text(_)) {
+            // Typing is a risky write action: we cannot verify the frontmost app is not
+            // one that holds secrets, so refuse it.
+            return Err("typing is refused on Linux: protected-app detection is unavailable".to_owned());
+        }
         if let Command::Find(text) = command {
             if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
                 return Err(batch::INTERRUPTED.to_owned());
@@ -1647,6 +1684,17 @@ fn expects_reply_for_call(call_turn: u64, current_turn: u64) -> bool {
     call_turn == current_turn
 }
 
+/// Returns true when the session is running under a Wayland compositor.
+///
+/// Detected from the `XDG_SESSION_TYPE` environment variable (set by most display
+/// managers) and the presence of `WAYLAND_DISPLAY`. Neither check is perfect — a
+/// nested X11 session inside Wayland could report either way — but together they
+/// catch the common case well enough to warn the person once at session start.
+fn is_running_on_wayland() -> bool {
+    std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland")
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1655,5 +1703,24 @@ mod tests {
     fn stale_call_finished_does_not_expect_a_reply() {
         assert!(expects_reply_for_call(4, 4));
         assert!(!expects_reply_for_call(3, 4));
+    }
+
+    use super::*;
+
+    #[test]
+    fn refuse_protected_app_fails_closed_on_linux() {
+        // Protected-app detection is unavailable on Linux, so every risky action
+        // must be refused rather than silently allowed.
+        assert!(refuse_protected_app().is_err());
+        assert_eq!(
+            refuse_protected_app().unwrap_err(),
+            "protected-app detection is unavailable on Linux; risky actions are refused"
+        );
+    }
+
+    #[test]
+    fn is_running_on_wayland_runs_without_panic() {
+        // Reads only environment variables; never mutates global state.
+        let _ = is_running_on_wayland();
     }
 }

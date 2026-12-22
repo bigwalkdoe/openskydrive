@@ -193,7 +193,7 @@ impl EventSink for UinputEventSink {
                     MouseButton::Middle => 274,
                 };
                 let value = if matches!(action, MouseAction::Down | MouseAction::Drag) { 1 } else { 0 };
-                UinputEventSink::emit(&mut self.keyboard, &[InputEvent::new(EventType::KEY.0, code, value)])?;
+                UinputEventSink::emit(&mut self.pointer, &[InputEvent::new(EventType::KEY.0, code, value)])?;
             }
         }
         Ok(())
