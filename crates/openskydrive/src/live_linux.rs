@@ -1239,6 +1239,7 @@ fn is_running_on_wayland() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live_shared::expects_reply_for_call;
 
     #[test]
     fn stale_call_finished_does_not_expect_a_reply() {
