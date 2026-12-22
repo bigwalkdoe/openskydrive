@@ -360,6 +360,30 @@ pub(crate) fn spawn_network<S: EventSink + Send + 'static>(
     });
 }
 
+/// How a session's run ended.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Ending {
+    /// Something the session cannot go on without failed: end with this reason.
+    Failed(String),
+    /// End the process with this status and nothing more to say: done (0) or, with
+    /// `--exit-when-idle`, a service error with nothing left running (1).
+    Exit(i32),
+    /// Every sender of signals is gone; nothing more will happen.
+    Closed,
+}
+
+impl Ending {
+    /// What the process does once its session ended this way.
+    pub fn end_process(self, exit_on_failure: fn(&str) -> !) {
+        match self {
+            Self::Failed(reason) => exit_on_failure(&reason),
+            Self::Exit(status) => exit_process(status),
+            // The app returns on its own; added servers must not outlive it.
+            Self::Closed => osd_mcp::kill_all(),
+        }
+    }
+}
+
 /// Reacts to the model's events. Platform behavior lives in the entry files'
 /// extension impls and in the cfg-gated fields.
 pub(crate) struct Conductor {

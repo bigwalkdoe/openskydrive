@@ -18,7 +18,7 @@ use crate::doctor::{MicrophoneAccess, microphone_access};
 use crate::gate;
 use crate::reply_setting;
 use crate::live_shared::{
-    CONFIRM_WAIT, Conductor, ExecutingGuard, HEALTHY_CONNECTION, MAX_PLAYBACK_WAIT, MAX_REFUSALS, SETTLE,
+    CONFIRM_WAIT, Conductor, Ending, ExecutingGuard, HEALTHY_CONNECTION, MAX_PLAYBACK_WAIT, MAX_REFUSALS, SETTLE,
     SETTLE_POLL, Shared, Signal, WORDS_TIMEOUT, Work, cursor_target, print_line, release,
     exit_process, spawn_cursor_mood, spawn_network, spawn_screen_watch,
 };
@@ -441,7 +441,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     let menu_cancel = Arc::clone(&conductor.shared.cancel);
     let menu_shared = Arc::clone(&conductor.shared);
     let can_speak = !conductor.options.no_audio;
-    std::thread::spawn(move || conductor.run(signal_queue).end_process());
+    std::thread::spawn(move || conductor.run(signal_queue).end_process(exit_on_failure));
 
     let newer_version = Arc::new(std::sync::OnceLock::new());
     if should_check_for_update {
@@ -851,29 +851,6 @@ fn piece_word(piece: osd_chess::Piece) -> &'static str {
 }
 
 /// How the conductor's part of a session ended.
-#[derive(Debug, Clone, PartialEq)]
-enum Ending {
-    /// Something the session cannot go on without failed: end with this reason.
-    Failed(String),
-    /// End the process with this status and nothing more to say: done (0) or, with
-    /// `--exit-when-idle`, a service error with nothing left running (1).
-    Exit(i32),
-    /// Every sender of signals is gone; nothing more will happen.
-    Closed,
-}
-
-impl Ending {
-    /// What the process does once its session ended this way.
-    fn end_process(self) {
-        match self {
-            Self::Failed(reason) => exit_on_failure(&reason),
-            Self::Exit(status) => exit_process(status),
-            // The app returns on its own; added servers must not outlive it.
-            Self::Closed => osd_mcp::kill_all(),
-        }
-    }
-}
-
 impl Conductor {
     fn run(mut self, signals: mpsc::Receiver<Signal>) -> Ending {
         let mut spoken = String::new();
