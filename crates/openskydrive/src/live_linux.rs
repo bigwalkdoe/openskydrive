@@ -702,8 +702,18 @@ fn linux_pre_execute(
     command: &Command,
     _turn: u64,
     _log: &mut CallLog,
-    _capturer: &mut Option<ScreenCapturer>,
+    capturer: &mut Option<ScreenCapturer>,
 ) -> Option<Result<(), String>> {
+    // The capturer is created lazily on the first picture. Once it exists, learn
+    // the screencast stream it opened so pointer input can be absolute: the
+    // capture and input portals are separate sessions, so the pointer side has
+    // to be told the stream explicitly. The worker geometry is the picture the
+    // capturer produces, so it maps 1:1.
+    if let Some(capturer) = capturer.as_ref() {
+        let picture =
+            (worker.geometry.width.round().max(1.0) as u32, worker.geometry.height.round().max(1.0) as u32);
+        remember_pointer_space(capturer, picture);
+    }
     if matches!(command, Command::Open(_) | Command::OpenAddress(_) | Command::Window(_) | Command::Inspect) {
         // Opening apps and web addresses and arranging windows needs the frontmost app;
         // inspect needs one that can be outlined.
