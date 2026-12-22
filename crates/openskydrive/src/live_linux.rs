@@ -318,6 +318,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         picture_width: options.picture_width,
         locator,
         toolbox: toolbox.map(std::cell::RefCell::new),
+        pre: linux_pre_execute,
         _hooks: std::marker::PhantomData,
     };
     std::thread::spawn(move || worker.run(work_queue));
@@ -704,147 +705,7 @@ impl Worker<SessionSink, LinuxHooks, ScreenCapturer> {
         report
     }
 
-    /// Takes a picture, unless an app that holds secrets is frontmost: its window must never
-    /// be sent to the model. The capturer is created on first use and again after a failure.
-    /// A picture of the screen once it has stopped changing after a batch, or `None` when the
-    /// turn was overtaken or no picture can be taken. Waiting for the screen, and not for a
-    /// fixed time, gives a quick answer on a quiet screen and a finished picture after a
-    /// transition.
-    fn run_line(&self, line: &str, turn: u64, log: &mut CallLog, capturer: &mut Option<ScreenCapturer>) {
-        if log.has_failed() {
-            return;
-        }
-        let parsed = parse_line(line);
-        // After a find only lines that act on nothing may follow: drawing around what was found
-        // is what find is for, but an input line would act on a guess.
-        let is_safe_after_find = matches!(&parsed,
-            Ok(command) if command.is_annotation() || matches!(command, Command::Zoom(_) | Command::Stop));
-        if log.has_found() && !is_safe_after_find {
-            session_log::record("command", &batch::loggable(line));
-            session_log::record("failed", batch::AFTER_FIND);
-            return log.fail(batch::AFTER_FIND);
-        }
-        // A line that describes something right after typed text is most likely the rest of
-        // that text, broken over two lines: it is private, and must not be logged, sent to
-        // the lookup model or acted on.
-        let is_stray_text =
-            log.follows_text() && matches!(parsed, Ok(Command::Aimed { .. } | Command::Find(_)));
-        log.set_follows_text(matches!(parsed, Ok(Command::Text(_))));
-        let shown = if is_stray_text { batch::hidden(line) } else { batch::loggable(line) };
-        tracing::info!(command = %shown, "command");
-        session_log::record("command", &shown);
-        if is_stray_text {
-            release(&self.executor);
-            session_log::record("failed", batch::AIMED_AFTER_TEXT);
-            return log.fail(batch::AIMED_AFTER_TEXT);
-        }
-        let command = match parsed {
-            Ok(command) => command,
-            Err(error) => {
-                release(&self.executor);
-                session_log::record("failed", &batch::loggable_error(&error));
-                return log.fail(&format!("`{line}`: {error}"));
-            }
-        };
-        if let Err(reason) = self.execute(&command, turn, log, capturer) {
-            release(&self.executor);
-            // A reason can quote a description, which names what is on the screen.
-            session_log::record("failed", &batch::without_quotes(&reason));
-            log.fail(&format!("`{line}`: {reason}"));
-        } else {
-            log.record_success();
-        }
     }
-
-    fn execute(
-        &self,
-        command: &Command,
-        turn: u64,
-        log: &mut CallLog,
-        capturer: &mut Option<ScreenCapturer>,
-    ) -> Result<(), String> {
-        if command.is_annotation() {
-            self.overlay.apply(command.clone());
-            return Ok(());
-        }
-        if matches!(command, Command::Stop) {
-            return Err("stopped as requested".to_owned());
-        }
-        if let Command::Zoom(point) = command {
-            log.request_zoom(*point);
-            return Ok(());
-        }
-        if matches!(
-            command,
-            Command::Open(_) | Command::OpenAddress(_) | Command::Window(_) | Command::Inspect
-        ) {
-            // Opening apps and web addresses and arranging windows needs the frontmost app;
-            // inspect needs one that can be outlined.
-            return Err(
-                "opening apps, opening web addresses, arranging windows and inspect are not available on Linux"
-                    .to_owned(),
-            );
-        }
-        if matches!(command, Command::Text(_)) {
-            // Typing is a risky write action: we cannot verify the frontmost app is not
-            // one that holds secrets, so refuse it.
-            return Err("typing is refused on Linux: protected-app detection is unavailable".to_owned());
-        }
-        refuse_risky_keys(command, lock(&self.executor).held_modifiers())?;
-        if let Command::Find(text) = command {
-            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-                return Err(batch::INTERRUPTED.to_owned());
-            }
-            // Alone in its call: nothing is held down or still moving while the lookup runs,
-            // its result always fits, and a stray line of typed text that happens to start
-            // with "find" is not sent anywhere.
-            if !log.is_untouched() {
-                return Err("find must be the only line of a call".to_owned());
-            }
-            let targets = osd_engine::locate::targets(text);
-            let positions = self.locate(&targets, turn, capturer)?;
-            log.add_note(&osd_engine::locate::describe(&targets, &positions));
-            log.mark_found();
-            return Ok(());
-        }
-        let aimed;
-        let command = match command {
-            Command::Aimed { action, targets } => {
-                aimed = self.aim(*action, targets, turn, log, capturer)?;
-                &aimed
-            }
-            other => other,
-        };
-        if let Command::Keys { chords, times } = command {
-            return self.press_row(chords, *times, turn, log);
-        }
-        self.act(command, turn, log, Duration::ZERO)
-    }
-
-    /// Presses a row of keys one press at a time, with everything that happens between two
-    /// lines of a call happening between two presses as well: a sound pauses the row, and a
-    /// protected app coming to the front, the person typing or speaking ends it. A row can
-    /// last seconds, far too long to run unchecked.
-    fn press_row(
-        &self,
-        chords: &[osd_command::KeyChord],
-        times: u32,
-        turn: u64,
-        log: &mut CallLog,
-    ) -> Result<(), String> {
-        let mut is_first = true;
-        for _ in 0..times {
-            for chord in chords {
-                if !std::mem::take(&mut is_first) {
-                    self.wait_while_held(turn);
-                    refuse_protected_app()?;
-                }
-                self.act(&Command::Press(*chord), turn, log, osd_input::KEY_GAP)?;
-            }
-        }
-        Ok(())
-    }
-}
 
 /// Returns true when the session is running under a Wayland compositor.
 ///
@@ -958,5 +819,34 @@ impl crate::live_shared::ConfirmRisky for LinuxHooks {
         }
         Ok(None)
     }
+}
+
+
+fn linux_pre_execute(
+    worker: &Worker<SessionSink, LinuxHooks, ScreenCapturer>,
+    command: &Command,
+    turn: u64,
+    log: &mut CallLog,
+    capturer: &mut Option<ScreenCapturer>,
+) -> Option<Result<(), String>> {
+        if matches!(
+            command,
+            Command::Open(_) | Command::OpenAddress(_) | Command::Window(_) | Command::Inspect
+        ) {
+            // Opening apps and web addresses and arranging windows needs the frontmost app;
+            // inspect needs one that can be outlined.
+            return Some(Err(
+                "opening apps, opening web addresses, arranging windows and inspect are not available on Linux"
+                    .to_owned(),
+            ));
+        }
+        if matches!(command, Command::Text(_)) {
+            // Typing is a risky write action: we cannot verify the frontmost app is not
+            // one that holds secrets, so refuse it.
+            return Some(Err("typing is refused on Linux: protected-app detection is unavailable".to_owned()));
+        }
+        if let Err(error) = refuse_risky_keys(command, lock(&worker.executor).held_modifiers()) { return Some(Err(error)); }
+
+    None
 }
 

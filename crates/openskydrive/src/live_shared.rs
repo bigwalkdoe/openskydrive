@@ -21,7 +21,7 @@ use osd_engine::reply_mode::{self, ReplyMode};
 #[cfg(target_os = "macos")]
 use osd_engine::task_desk::Nudge;
 use osd_audio::Playback;
-use osd_command::{AimedAction, Command, MoveTarget, Point};
+use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line};
 use osd_engine::reply_mode::SharedReplyMode;
 use osd_engine::task_desk::TaskDesk;
 use osd_engine::realtime::{RealtimeConfig, SessionEnd};
@@ -620,6 +620,166 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
 
 }
 
+impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> Worker<S, H, C> {
+    pub(crate) fn execute(
+        &self,
+        command: &Command,
+        turn: u64,
+        log: &mut batch::CallLog,
+        capturer: &mut Option<C>,
+    ) -> Result<(), String> {
+        if command.is_annotation() {
+            self.overlay.apply(command.clone());
+            return Ok(());
+        }
+        if matches!(command, Command::Stop) {
+            return Err("stopped as requested".to_owned());
+        }
+        if let Command::Zoom(point) = command {
+            log.request_zoom(*point);
+            return Ok(());
+        }
+        if let Some(result) = (self.pre)(self, command, turn, log, capturer) {
+            return result;
+        }
+        if let Command::Find(text) = command {
+            if self.is_stale(turn) || H::is_shutting_down().load(Ordering::SeqCst) {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            // Alone in its call: nothing is held down or still moving while the lookup runs,
+            // its result always fits, and a stray line of typed text that happens to start
+            // with "find" is not sent anywhere.
+            if !log.is_untouched() {
+                return Err("find must be the only line of a call".to_owned());
+            }
+            let targets = osd_engine::locate::targets(text);
+            let positions = self.locate(&targets, turn, capturer)?;
+            log.add_note(&osd_engine::locate::describe(&targets, &positions));
+            log.mark_found();
+            return Ok(());
+        }
+        let aimed;
+        let command = match command {
+            Command::Aimed { action, targets } => {
+                aimed = self.aim(*action, targets, turn, log, capturer)?;
+                &aimed
+            }
+            other => other,
+        };
+        if let Command::Keys { chords, times } = command {
+            return self.press_row(chords, *times, turn, log);
+        }
+        self.act(command, turn, log, Duration::ZERO)
+    }
+    /// Presses a row of keys one press at a time, with everything that happens between two
+    /// lines of a call happening between two presses as well: a sound pauses the row, and a
+    /// protected app coming to the front, the person typing or speaking ends it. A row can
+    /// last seconds, far too long to run unchecked.
+    fn press_row(
+        &self,
+        chords: &[osd_command::KeyChord],
+        times: u32,
+        turn: u64,
+        log: &mut batch::CallLog,
+    ) -> Result<(), String> {
+        let mut is_first = true;
+        for _ in 0..times {
+            for chord in chords {
+                if !std::mem::take(&mut is_first) {
+                    self.wait_while_held(turn);
+                    H::refuse_protected_app()?;
+                }
+                self.act(&Command::Press(*chord), turn, log, osd_input::KEY_GAP)?;
+            }
+        }
+        Ok(())
+    }
+
+}
+
+impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> Worker<S, H, C> {
+    pub(crate) fn run_line(&self, line: &str, turn: u64, log: &mut batch::CallLog, capturer: &mut Option<C>) {
+        if log.has_failed() {
+            return;
+        }
+        let parsed = {
+            #[cfg(target_os = "macos")]
+            {
+                match self.grids.borrow().resolve(line) {
+                    Ok(resolved) => parse_line(&resolved),
+                    Err(error) => {
+                        session_log::record("command", &batch::loggable(line));
+                        session_log::record("failed", "unknown grid or cell");
+                        release(&self.executor);
+                        return log.fail(&format!("`{line}`: {error}"));
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                parse_line(line)
+            }
+        };
+        // After a find only lines that act on nothing may follow: drawing around what was found
+        // is what find is for, but an input line would act on a guess.
+        let is_safe_after_find = matches!(&parsed,
+            Ok(command) if command.is_annotation() || matches!(command, Command::Zoom(_) | Command::Stop));
+        if log.has_found() && !is_safe_after_find {
+            session_log::record("command", &batch::loggable(line));
+            session_log::record("failed", batch::AFTER_FIND);
+            return log.fail(batch::AFTER_FIND);
+        }
+        // A line that describes something right after typed text is most likely the rest of
+        // that text, broken over two lines: it is private, and must not be logged, sent to
+        // the lookup model or acted on.
+        // A `#N` line names a number from a reading, which prose does not.
+        let is_stray_text =
+            log.follows_text() && matches!(parsed, Ok(Command::Aimed { .. } | Command::Find(_)));
+        let fill_follows_text = {
+            #[cfg(target_os = "macos")]
+            {
+                matches!(parsed, Ok(Command::Element { action: osd_command::ElementAction::Fill(_), .. }))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        };
+        log.set_follows_text(matches!(parsed, Ok(Command::Text(_))) || fill_follows_text);
+        let shown = if is_stray_text { batch::hidden(line) } else { batch::loggable(line) };
+        tracing::info!(command = %shown, "command");
+        session_log::record("command", &shown);
+        if is_stray_text {
+            release(&self.executor);
+            session_log::record("failed", batch::AIMED_AFTER_TEXT);
+            return log.fail(batch::AIMED_AFTER_TEXT);
+        }
+        #[cfg(target_os = "macos")]
+        if (log.has_read() || self.are_refs_pending.get()) && matches!(parsed, Ok(Command::Element { .. })) {
+            release(&self.executor);
+            session_log::record("failed", batch::ELEMENT_AFTER_READ);
+            return log.fail(batch::ELEMENT_AFTER_READ);
+        }
+        let command = match parsed {
+            Ok(command) => command,
+            Err(error) => {
+                release(&self.executor);
+                session_log::record("failed", &batch::loggable_error(&error));
+                return log.fail(&format!("`{line}`: {error}"));
+            }
+        };
+        if let Err(reason) = self.execute(&command, turn, log, capturer) {
+            release(&self.executor);
+            // A reason can quote a description, which names what is on the screen.
+            session_log::record("failed", &batch::without_quotes(&reason));
+            log.fail(&format!("`{line}`: {reason}"));
+        } else {
+            log.record_success();
+        }
+    }
+
+}
+
 /// Platform pieces the shared session code needs.
 pub(crate) trait SessionHooks {
     /// Whether the process is shutting down.
@@ -671,6 +831,16 @@ pub(crate) struct Locator {
     pub refusals: std::sync::atomic::AtomicU32,
 }
 
+/// Per-platform dispatch before the shared command tail: `Some` when the platform
+/// handled the command, `None` to fall through to the shared tail.
+pub(crate) type PreExecute<S, H, C> = fn(
+    &Worker<S, H, C>,
+    &Command,
+    u64,
+    &mut batch::CallLog,
+    &mut Option<C>,
+) -> Option<Result<(), String>>;
+
 /// Executes commands and takes pictures, one thing at a time.
 pub(crate) struct Worker<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> {
     pub locator: Option<Locator>,
@@ -694,7 +864,9 @@ pub(crate) struct Worker<S: EventSink + Send + 'static, H: SessionHooks + Confir
     #[cfg(target_os = "macos")]
     pub grids: std::cell::RefCell<osd_command::grid::Grids>,
     /// The MCP servers the person added, if any.
-    pub toolbox: Option<std::cell::RefCell<crate::toolbox::Toolbox>>,
+        /// Per-platform dispatch before the shared command tail.
+    pub pre: PreExecute<S, H, C>,
+pub toolbox: Option<std::cell::RefCell<crate::toolbox::Toolbox>>,
     /// The chess tool, unless `--no-chess-engine`; it starts Stockfish at its first use.
     #[cfg(target_os = "macos")]
     pub chess: Option<std::cell::RefCell<osd_chess::ChessTool>>,

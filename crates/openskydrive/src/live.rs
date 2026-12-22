@@ -399,6 +399,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         toolbox: toolbox.map(std::cell::RefCell::new),
         chess,
         chess_watch: std::cell::RefCell::default(),
+        pre: mac_pre_execute,
         _hooks: std::marker::PhantomData,
     };
     std::thread::spawn(move || worker.run(work_queue));
@@ -1998,214 +1999,6 @@ impl Worker<CgSink, MacHooks, ScreenCapturer> {
         }
     }
 
-    fn run_line(&self, line: &str, turn: u64, log: &mut CallLog, capturer: &mut Option<ScreenCapturer>) {
-        if log.has_failed() {
-            return;
-        }
-        // Cells of a named grid become positions before anything else looks at the line.
-        let parsed = match self.grids.borrow().resolve(line) {
-            Ok(resolved) => parse_line(&resolved),
-            Err(error) => {
-                session_log::record("command", &batch::loggable(line));
-                session_log::record("failed", "unknown grid or cell");
-                release(&self.executor);
-                return log.fail(&format!("`{line}`: {error}"));
-            }
-        };
-        // After a find only lines that act on nothing may follow: drawing around what was found
-        // is what find is for, but an input line would act on a guess.
-        let is_safe_after_find = matches!(&parsed,
-            Ok(command) if command.is_annotation() || matches!(command, Command::Zoom(_) | Command::Stop));
-        if log.has_found() && !is_safe_after_find {
-            session_log::record("command", &batch::loggable(line));
-            session_log::record("failed", batch::AFTER_FIND);
-            return log.fail(batch::AFTER_FIND);
-        }
-        // A line that describes something right after typed text is most likely the rest of
-        // that text, broken over two lines: it is private, and must not be logged, sent to
-        // the lookup model or acted on.
-        // A `#N` line names a number from a reading, which prose does not.
-        let is_stray_text =
-            log.follows_text() && matches!(parsed, Ok(Command::Aimed { .. } | Command::Find(_)));
-        // Text typed by `fill` can run onto the next line too (`pick` ends with Return).
-        log.set_follows_text(matches!(
-            parsed,
-            Ok(Command::Text(_) | Command::Element { action: osd_command::ElementAction::Fill(_), .. })
-        ));
-        let shown = if is_stray_text { batch::hidden(line) } else { batch::loggable(line) };
-        tracing::info!(command = %shown, "command");
-        session_log::record("command", &shown);
-        if is_stray_text {
-            release(&self.executor);
-            session_log::record("failed", batch::AIMED_AFTER_TEXT);
-            return log.fail(batch::AIMED_AFTER_TEXT);
-        }
-        // Numbers from a `read` whose result the model has not had yet, in this call or in
-        // another running beside it, are not the ones it means.
-        if (log.has_read() || self.are_refs_pending.get()) && matches!(parsed, Ok(Command::Element { .. })) {
-            release(&self.executor);
-            session_log::record("failed", batch::ELEMENT_AFTER_READ);
-            return log.fail(batch::ELEMENT_AFTER_READ);
-        }
-        let command = match parsed {
-            Ok(command) => command,
-            Err(error) => {
-                release(&self.executor);
-                session_log::record("failed", &batch::loggable_error(&error));
-                return log.fail(&format!("`{line}`: {error}"));
-            }
-        };
-        if let Err(reason) = self.execute(&command, turn, log, capturer) {
-            release(&self.executor);
-            // A reason can quote a description, which names what is on the screen.
-            session_log::record("failed", &batch::without_quotes(&reason));
-            log.fail(&format!("`{line}`: {reason}"));
-        } else {
-            log.record_success();
-        }
-    }
-
-    fn execute(
-        &self,
-        command: &Command,
-        turn: u64,
-        log: &mut CallLog,
-        capturer: &mut Option<ScreenCapturer>,
-    ) -> Result<(), String> {
-        if command.is_annotation() {
-            self.overlay.apply(command.clone());
-            return Ok(());
-        }
-        if matches!(command, Command::Stop) {
-            return Err("stopped as requested".to_owned());
-        }
-        if let Command::Zoom(point) = command {
-            log.request_zoom(*point);
-            return Ok(());
-        }
-        if let Command::OpenAddress(address) = command {
-            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-                return Err(batch::INTERRUPTED.to_owned());
-            }
-            if self.shared.has_person_typed.load(Ordering::SeqCst) {
-                return Err(batch::PERSON_TYPED.to_owned());
-            }
-            // Acting from here: keys pressed now stop it, and a stop left over from an earlier
-            // turn does not.
-            let _executing = ExecutingGuard::new(&self.shared.is_executing);
-            self.shared.cancel.store(false, Ordering::SeqCst);
-            let app = runner::open_address(address, || self.check_waiting(turn))?;
-            // `wait` starts by clearing the stop flag, so a stop that came in just now is
-            // looked at first.
-            self.check_waiting(turn)
-                .map_err(|reason| format!("{reason}; the web page was already opened"))?;
-            // The page then loads: the line ends once the screen rests, or after 5 s. The page
-            // is open whatever the wait finds, so an interruption says so, and anything else
-            // is told as a note, so the model does not open it a second time.
-            let settled =
-                self.wait(&osd_command::WaitCondition::Still, OPEN_ADDRESS_WAIT, turn, log, capturer);
-            if let Err(reason) = &settled
-                && batch::is_interruption(reason)
-            {
-                return Err(format!("{reason}; the web page was already opened"));
-            }
-            let rest = match settled {
-                Ok(()) => String::new(),
-                Err(reason) => format!(" The page may not have finished: {reason}."),
-            };
-            log.add_note(&format!(
-                "Opened the web page in the browser; the frontmost app is now {app}.{rest} Check a picture, or `inspect` it, before acting on it."
-            ));
-            return Ok(());
-        }
-        if let Command::Open(name) = command {
-            // Allowed even when a protected app is in front: it is the way out of one.
-            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-                return Err(batch::INTERRUPTED.to_owned());
-            }
-            if self.shared.has_person_typed.load(Ordering::SeqCst) {
-                return Err(batch::PERSON_TYPED.to_owned());
-            }
-            let app = runner::open_app(name)?;
-            log.add_note(&format!("Opened: the frontmost app is now {app}."));
-            return Ok(());
-        }
-        refuse_protected_app()?;
-        if let Command::Wait { condition, up_to_milliseconds } = command {
-            return self.wait(condition, Duration::from_millis(*up_to_milliseconds), turn, log, capturer);
-        }
-        if let Command::Window(action) = command {
-            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-                return Err(batch::INTERRUPTED.to_owned());
-            }
-            if self.shared.has_person_typed.load(Ordering::SeqCst) {
-                return Err(batch::PERSON_TYPED.to_owned());
-            }
-            log.add_note(&runner::arrange_window(*action)?);
-            return Ok(());
-        }
-        if let Command::Grid { name, grid } = command {
-            self.grids.borrow_mut().set(name, *grid).map_err(|error| error.to_string())?;
-            log.add_note(&grid_note(name, grid));
-            return Ok(());
-        }
-        if matches!(command, Command::Inspect) {
-            let text = runner::inspect_text(self.geometry).map_err(|error| error.to_string())?;
-            log.add_note(&text);
-            return Ok(());
-        }
-        if matches!(command, Command::Read) {
-            // A failed read leaves no numbers behind that the model might take as current.
-            self.refs.borrow_mut().1.clear();
-            let (reading, read_from) = runner::reading(self.geometry).map_err(|error| error.to_string())?;
-            // First, so that no words of the page can stand before it.
-            let note = format!("\n{READING_NOTICE}\n{}", reading.text);
-            let kept = log.add_note(&note);
-            let reading_number = self.readings_taken.get() + 1;
-            self.readings_taken.set(reading_number);
-            log.mark_read(reading_number);
-            // Only numbers whose lines reached the model may be used; a long call can cut
-            // the reading short.
-            let seen: String = note.chars().take(kept).collect();
-            let mut refs = reading.refs;
-            refs.retain(|item| seen.contains(&format!("\n#{} ", item.number)));
-            *self.refs.borrow_mut() = (read_from, refs);
-            self.are_refs_pending.set(true);
-            return Ok(());
-        }
-        if let Command::Element { number, action } = command {
-            return self.act_on_element(*number, action, turn, log, capturer);
-        }
-        if let Command::Find(text) = command {
-            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-                return Err(batch::INTERRUPTED.to_owned());
-            }
-            // Alone in its call: nothing is held down or still moving while the lookup runs,
-            // its result always fits, and a stray line of typed text that happens to start
-            // with "find" is not sent anywhere.
-            if !log.is_untouched() {
-                return Err("find must be the only line of a call".to_owned());
-            }
-            let targets = osd_engine::locate::targets(text);
-            let positions = self.locate(&targets, turn, capturer)?;
-            log.add_note(&osd_engine::locate::describe(&targets, &positions));
-            log.mark_found();
-            return Ok(());
-        }
-        let aimed;
-        let command = match command {
-            Command::Aimed { action, targets } => {
-                aimed = self.aim(*action, targets, turn, log, capturer)?;
-                &aimed
-            }
-            other => other,
-        };
-        if let Command::Keys { chords, times } = command {
-            return self.press_row(chords, *times, turn, log);
-        }
-        self.act(command, turn, log, Duration::ZERO)
-    }
-
     /// Carries out a `wait` line: looks at the screen or the front window's text again and
     /// again until what it waits for happens, or fails the line when it does not in time.
     /// Interrupted like any other line: a new turn, the person typing, or Esc Esc end it.
@@ -2334,29 +2127,6 @@ impl Worker<CgSink, MacHooks, ScreenCapturer> {
         }
     }
 
-    /// Presses a row of keys one press at a time, with everything that happens between two
-    /// lines of a call happening between two presses as well: a sound pauses the row, and a
-    /// protected app coming to the front, the person typing or speaking ends it. A row can
-    /// last seconds, far too long to run unchecked.
-    fn press_row(
-        &self,
-        chords: &[osd_command::KeyChord],
-        times: u32,
-        turn: u64,
-        log: &mut CallLog,
-    ) -> Result<(), String> {
-        let mut is_first = true;
-        for _ in 0..times {
-            for chord in chords {
-                if !std::mem::take(&mut is_first) {
-                    self.wait_while_held(turn);
-                    refuse_protected_app()?;
-                }
-                self.act(&Command::Press(*chord), turn, log, osd_input::KEY_GAP)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Put before every reading: what follows is the window's own words.
@@ -2613,5 +2383,140 @@ impl crate::live_shared::ConfirmRisky for MacHooks {
         }
         Ok(Some(pointer_after))
     }
+}
+
+
+fn mac_pre_execute(
+    worker: &Worker<CgSink, MacHooks, ScreenCapturer>,
+    command: &Command,
+    turn: u64,
+    log: &mut CallLog,
+    capturer: &mut Option<ScreenCapturer>,
+) -> Option<Result<(), String>> {
+        if let Command::OpenAddress(address) = command {
+            if worker.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Some(Err(batch::INTERRUPTED.to_owned()));
+            }
+            if worker.shared.has_person_typed.load(Ordering::SeqCst) {
+                return Some(Err(batch::PERSON_TYPED.to_owned()));
+            }
+            // Acting from here: keys pressed now stop it, and a stop left over from an earlier
+            // turn does not.
+            let _executing = ExecutingGuard::new(&worker.shared.is_executing);
+            worker.shared.cancel.store(false, Ordering::SeqCst);
+            let app = match runner::open_address(address, || worker.check_waiting(turn)) {
+                Ok(app) => app,
+                Err(error) => return Some(Err(error.to_string())),
+            };
+            // `wait` starts by clearing the stop flag, so a stop that came in just now is
+            // looked at first.
+            if let Err(reason) = worker.check_waiting(turn) {
+                return Some(Err(format!("{reason}; the web page was already opened")));
+            }
+            // The page then loads: the line ends once the screen rests, or after 5 s. The page
+            // is open whatever the wait finds, so an interruption says so, and anything else
+            // is told as a note, so the model does not open it a second time.
+            let settled =
+                worker.wait(&osd_command::WaitCondition::Still, OPEN_ADDRESS_WAIT, turn, log, capturer);
+            if let Err(reason) = &settled
+                && batch::is_interruption(reason)
+            {
+                return Some(Err(format!("{reason}; the web page was already opened")));
+            }
+            let rest = match settled {
+                Ok(()) => String::new(),
+                Err(reason) => format!(" The page may not have finished: {reason}."),
+            };
+            log.add_note(&format!(
+                "Opened the web page in the browser; the frontmost app is now {app}.{rest} Check a picture, or `inspect` it, before acting on it."
+            ));
+            return Some(Ok(()));
+        }
+        if let Command::Open(name) = command {
+            // Allowed even when a protected app is in front: it is the way out of one.
+            if worker.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Some(Err(batch::INTERRUPTED.to_owned()));
+            }
+            if worker.shared.has_person_typed.load(Ordering::SeqCst) {
+                return Some(Err(batch::PERSON_TYPED.to_owned()));
+            }
+            let app = match runner::open_app(name) {
+                Ok(app) => app,
+                Err(error) => return Some(Err(error.to_string())),
+            };
+            log.add_note(&format!("Opened: the frontmost app is now {app}."));
+            return Some(Ok(()));
+        }
+        if let Err(error) = refuse_protected_app() { return Some(Err(error)); }
+        if let Command::Wait { condition, up_to_milliseconds } = command {
+            return Some(worker.wait(
+                condition,
+                Duration::from_millis(*up_to_milliseconds),
+                turn,
+                log,
+                capturer,
+            ));
+        }
+        if let Command::Window(action) = command {
+            if worker.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Some(Err(batch::INTERRUPTED.to_owned()));
+            }
+            if worker.shared.has_person_typed.load(Ordering::SeqCst) {
+                return Some(Err(batch::PERSON_TYPED.to_owned()));
+            }
+            match runner::arrange_window(*action) {
+                Ok(note) => log.add_note(&note),
+                Err(error) => return Some(Err(error.to_string())),
+            };
+            return Some(Ok(()));
+        }
+        if let Command::Grid { name, grid } = command {
+            if let Err(error) = worker.grids.borrow_mut().set(name, *grid) {
+                return Some(Err(error.to_string()));
+            }
+            log.add_note(&grid_note(name, grid));
+            return Some(Ok(()));
+        }
+        if matches!(command, Command::Inspect) {
+            let text = match runner::inspect_text(worker.geometry) {
+                Ok(text) => text,
+                Err(error) => return Some(Err(error.to_string())),
+            };
+            log.add_note(&text);
+            return Some(Ok(()));
+        }
+        if matches!(command, Command::Read) {
+            // A failed read leaves no numbers behind that the model might take as current.
+            worker.refs.borrow_mut().1.clear();
+            let (reading, read_from) = match runner::reading(worker.geometry) {
+                Ok(result) => result,
+                Err(error) => return Some(Err(error.to_string())),
+            };
+            // First, so that no words of the page can stand before it.
+            let note = format!("\n{READING_NOTICE}\n{}", reading.text);
+            let kept = log.add_note(&note);
+            let reading_number = worker.readings_taken.get() + 1;
+            worker.readings_taken.set(reading_number);
+            log.mark_read(reading_number);
+            // Only numbers whose lines reached the model may be used; a long call can cut
+            // the reading short.
+            let seen: String = note.chars().take(kept).collect();
+            let mut refs = reading.refs;
+            refs.retain(|item| seen.contains(&format!("\n#{} ", item.number)));
+            *worker.refs.borrow_mut() = (read_from, refs);
+            worker.are_refs_pending.set(true);
+            return Some(Ok(()));
+        }
+        if let Command::Element { number, action } = command {
+            return Some(worker.act_on_element(
+                *number,
+                action,
+                turn,
+                log,
+                capturer,
+            ));
+        }
+
+    None
 }
 
