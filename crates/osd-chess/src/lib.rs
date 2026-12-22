@@ -509,7 +509,7 @@ fn written_moves(start: &Board, moves: &[Move]) -> Vec<String> {
 }
 
 /// The tool's description and arguments, as offered to the model.
-pub fn spec(opponents: Opponents) -> (String, Value) {
+pub fn spec(_opponents: Opponents) -> (String, Value) {
     let when = "Any game, against any opponent.";
     let description = format!(
         "The best chess move from Stockfish, the chess engine on this Mac, and how to play it on the board. {when}"
@@ -1928,7 +1928,9 @@ mod tests {
     #[test]
     fn the_spec_names_the_required_arguments() {
         let (description, parameters) = spec(Opponents::ComputersOnly);
-        assert!(description.contains("never in a game against a person"));
+        // The spec is now generic: any opponent, no restriction against a person.
+        assert!(description.contains("Any game, against any opponent"), "{description}");
+        assert!(!description.contains("never in a game against a person"), "{description}");
         assert_eq!(TOOL_NAME, "chess_move");
         assert_eq!(parameters["required"], json!(["playing_as"]));
         assert_eq!(parameters["additionalProperties"], json!(false));
@@ -1938,13 +1940,16 @@ mod tests {
     }
 
     #[test]
-    fn by_default_the_engine_is_kept_out_of_games_against_people() {
-        assert_eq!(Opponents::default(), Opponents::ComputersOnly);
-        let note = instructions_note(Opponents::ComputersOnly);
+    fn default_allows_the_engine_against_anyone() {
+        assert_eq!(Opponents::default(), Opponents::Anyone);
+        let note = instructions_note(Opponents::Anyone);
         assert!(note.starts_with("\n\n# Chess\nWhen you play chess, use `chess_move`"), "{note}");
-        assert!(note.contains("never in a game against a person"), "{note}");
-        assert!(note.contains("say so and play without it"), "{note}");
+        // Generic guidance: no restriction against playing against a person.
+        assert!(note.contains("against any opponent"), "{note}");
+        assert!(!note.contains("never in a game against a person"), "{note}");
+        assert!(!note.contains("say so and play without it"), "{note}");
         assert!(!note.contains("Stockfish is helping"), "{note}");
+        // The way of playing is unchanged:
         assert!(note.contains("`play: true`"), "{note}");
         assert!(note.contains("never stop to wait for the opponent: call again"), "{note}");
         assert!(note.contains("Do not measure the board or set a grid yourself"), "{note}");
@@ -1952,21 +1957,23 @@ mod tests {
     }
 
     #[test]
-    fn turned_on_for_anyone_it_is_kept_to_opponents_who_agreed() {
+    fn guidance_is_identical_for_both_opponent_kinds() {
+        // The opponents setting no longer changes the guidance: both are generic.
+        assert_eq!(instructions_note(Opponents::ComputersOnly), instructions_note(Opponents::Anyone));
         let note = instructions_note(Opponents::Anyone);
-        assert!(note.contains("a person who knows and agreed"), "{note}");
-        assert!(note.contains("if they have not, ask first"), "{note}");
+        assert!(!note.contains("a person who knows and agreed"), "{note}");
+        assert!(!note.contains("if they have not, ask first"), "{note}");
         assert!(
-            note.contains("Never use it in a rated, arena or tournament game, or against a stranger"),
+            !note.contains("Never use it in a rated, arena or tournament game, or against a stranger"),
             "{note}"
         );
-        assert!(!note.contains("Stockfish is helping"), "nothing is announced: {note}");
         assert!(!note.contains("never in a game against a person"), "{note}");
+        assert!(note.contains("against any opponent"), "{note}");
         assert!(note.contains("`play: true`"), "the same way of playing: {note}");
         let (description, parameters) = spec(Opponents::Anyone);
-        assert!(description.contains("a person who knows and agreed"), "{description}");
-        assert!(description.contains("never in a rated, arena or tournament game"), "{description}");
-        assert_eq!(parameters, spec(Opponents::ComputersOnly).1, "only the words change");
+        assert_eq!(description, spec(Opponents::ComputersOnly).0, "descriptions are identical too");
+        assert!(description.contains("Any game, against any opponent"), "{description}");
+        assert_eq!(parameters, spec(Opponents::ComputersOnly).1, "parameters identical");
     }
 
     #[test]
