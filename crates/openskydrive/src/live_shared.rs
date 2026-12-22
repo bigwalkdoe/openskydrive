@@ -922,6 +922,53 @@ impl Conductor {
         Ending::Closed
     }
 
+    pub(crate) fn follow(&mut self, step: gate::Step) {
+        match step {
+            gate::Step::Nothing => {}
+            gate::Step::Look => self.send_work(Work::Picture),
+            gate::Step::Pause => {
+                session_log::record("pause", "a sound was heard; waiting to learn if it is speech");
+                self.set_held(true);
+            }
+            gate::Step::Wait(item_id) => {
+                let signals = self.signals.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(WORDS_TIMEOUT);
+                    // The conductor only stops when the process exits.
+                    let _ = signals.send(Signal::WordsOverdue(item_id));
+                });
+            }
+            // The person spoke while the assistant was idle, perhaps between the rounds of a
+            // task: it waits for the answer to them. If that answer is silence, the sound was
+            // not for the assistant and the task goes on.
+            gate::Step::Reply => {
+                #[cfg(target_os = "macos")]
+            self.shared.task().pause_for_sound(self.shared.now());
+                self.ask_for_reply();
+            }
+            gate::Step::Interrupt { should_reply } => {
+                #[cfg(target_os = "macos")]
+            self.shared.task().pause_for_person(self.shared.now());
+                self.interrupt();
+                if should_reply {
+                    self.ask_for_reply();
+                }
+            }
+            gate::Step::Discard(item_id) => self.shared.send(EngineInput::Discard(item_id)),
+            gate::Step::Resume { discard, should_reply } => {
+                session_log::record("resume", "it was not a request; carrying on");
+                if let Some(item_id) = discard {
+                    self.shared.send(EngineInput::Discard(item_id));
+                }
+                self.set_held(false);
+                if should_reply {
+                    // Asked for once the assistant has finished what it was saying.
+                    self.shared.send(EngineInput::Reply);
+                }
+            }
+        }
+    }
+
     pub fn send_work(&self, work: Work) {
         // The worker only stops when the process exits.
         let _ = self.work.send(work);
