@@ -11,6 +11,7 @@ use crate::cursor::Mood;
 use crate::linux::confirm::ConfirmChip;
 use crate::linux::window::OverlayWindow;
 use glib::MainContext;
+use gtk4 as gtk;
 use osd_command::{Command, Point};
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -40,6 +41,13 @@ thread_local! {
 /// `points_per_pixel` is how many screen pixels one picture pixel covers. Returns `None`
 /// when there is no screen to draw on.
 pub fn install(points_per_pixel: f64) -> Option<OverlayHandle> {
+    // GTK must be initialized before the display/monitor lookup and the main
+    // loop; without it `gdk::Display::default()` is `None` and there is no
+    // screen to draw on. The caller runs the loop returned by
+    // `run_event_loop` on the thread that called this.
+    if gtk::init().is_err() {
+        return None;
+    }
     let window = OverlayWindow::new(points_per_pixel)?;
     OVERLAY.with(|overlay| overlay.replace(Some(window)));
     MAIN_CONTEXT.get_or_init(|| Mutex::new(Some(MainContext::default())));

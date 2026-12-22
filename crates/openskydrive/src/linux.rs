@@ -81,11 +81,22 @@ fn run_session(options: crate::RunOptions) -> anyhow::Result<()> {
     };
     let executor = Arc::new(Mutex::new(Executor::new(sink, geometry, ExecutorConfig::default())));
     let overlay = install(geometry.points_per_pixel).context("there is no screen to draw the overlay on")?;
-    let succeeded = run_lines(|command| execute_command(command, &executor, &overlay));
-    if let Err(error) = lock(&executor).release_all() {
-        tracing::error!(%error, "could not release held input");
-    }
-    std::process::exit(if succeeded { 0 } else { 1 });
+
+    // The GTK main loop owns the overlay window, so the command loop runs on a
+    // worker thread and the main thread runs the loop. The worker exits the
+    // process when the input stream ends, which also stops the GTK loop.
+    let worker_executor = Arc::clone(&executor);
+    std::thread::spawn(move || {
+        let succeeded = run_lines(|command| execute_command(command, &worker_executor, &overlay));
+        if let Err(error) = lock(&worker_executor).release_all() {
+            tracing::error!(%error, "could not release held input");
+        }
+        std::process::exit(if succeeded { 0 } else { 1 });
+    });
+
+    // The main thread runs the GTK loop: the overlay and the confirm chip draw
+    // and take clicks on it. It never returns.
+    osd_overlay::run_event_loop();
 }
 
 /// One input session: the portal backend or the uinput backend.
