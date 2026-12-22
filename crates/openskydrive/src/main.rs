@@ -2,39 +2,36 @@
 
 #[cfg(target_os = "macos")]
 mod audio_check;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 mod batch;
 #[cfg(target_os = "macos")]
 mod cursor_demo;
 #[cfg(target_os = "macos")]
 mod doctor;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 mod gate;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 mod key_store;
 #[cfg(target_os = "macos")]
 mod live;
 #[cfg(target_os = "macos")]
 mod reply_setting;
-#[cfg(target_os = "linux")]
-mod live_linux;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod live_shared;
 mod risk;
 #[cfg(target_os = "macos")]
 mod runner;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 mod session_log;
+#[cfg(target_os = "macos")]
+mod settings;
 #[cfg(target_os = "macos")]
 mod setup;
 #[cfg(target_os = "macos")]
 mod status_item;
 mod task_words;
 mod toolbox;
+#[cfg(target_os = "macos")]
+mod tutor_setting;
 mod waiting;
-
-#[cfg(target_os = "linux")]
-mod linux;
 
 use clap::{Parser, Subcommand};
 
@@ -89,7 +86,7 @@ enum CliCommand {
         max_width: u32,
     },
     /// Start a live voice session with the model.
-    Start(StartOptions),
+    Start(Box<StartOptions>),
     /// Ask for the API key again and check the permissions, then start a session.
     Setup,
     /// Shows why a session opened from Finder ended; started by that session as it ends.
@@ -194,6 +191,15 @@ struct StartOptions {
     /// `find` off.
     #[arg(long, default_value = "gpt-6-luna")]
     locator_model: String,
+    /// The text model `explain` asks to plan a lesson. A fast one keeps the wait short: the
+    /// board shows step 1 within a few seconds. An empty name turns `explain` off.
+    #[arg(long, default_value = osd_board::lesson::DEFAULT_PLANNER_MODEL)]
+    lesson_model: String,
+    /// The reasoning effort asked of the lesson model; `default` sends none and leaves it to
+    /// the model.
+    #[arg(long, default_value = osd_board::lesson::DEFAULT_PLANNER_EFFORT,
+          value_parser = ["default", "none", "low", "medium", "high", "xhigh"])]
+    lesson_effort: String,
     /// Do not show the assistant's cursor, the wing that moves where it acts and shows whether
     /// it is listening, thinking or speaking. It can be turned back on from the menu bar.
     #[arg(long)]
@@ -238,10 +244,6 @@ struct StartOptions {
     /// Seconds to keep the overlay on screen before exiting with --exit-when-idle.
     #[arg(long, default_value_t = 2.0, value_parser = parse_seconds)]
     linger: f64,
-    /// On Linux, which backend carries out the input: the RemoteDesktop portal (default, no
-    /// setup needed) or `/dev/uinput`, which needs the uinput setup. Ignored on macOS.
-    #[arg(long, default_value_t = InputBackend::Portal)]
-    input_backend: InputBackend,
 }
 
 /// Options for the `run` subcommand.
@@ -260,30 +262,6 @@ struct RunOptions {
     /// Write a PNG of the overlay to this path after the last command.
     #[arg(long)]
     snapshot: Option<std::path::PathBuf>,
-    /// On Linux, which backend carries out the input: the RemoteDesktop portal (default, no
-    /// setup needed) or `/dev/uinput`, which needs `scripts/setup-uinput.sh`. Ignored on macOS.
-    #[arg(long, default_value_t = InputBackend::Portal)]
-    input_backend: InputBackend,
-}
-
-/// On Linux: which backend carries out `run` input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
-enum InputBackend {
-    /// The xdg-desktop-portal RemoteDesktop interface. Needs no setup.
-    #[default]
-    Portal,
-    /// A virtual keyboard and pointer in `/dev/uinput`. Needs `scripts/setup-uinput.sh`.
-    #[value(name = "uinput")]
-    Uinput,
-}
-
-impl std::fmt::Display for InputBackend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            InputBackend::Portal => f.write_str("portal"),
-            InputBackend::Uinput => f.write_str("uinput"),
-        }
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -307,7 +285,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         CliCommand::Capture { path, max_width } => capture_once(&resolve(base, &path), max_width),
-        CliCommand::Start(options) => live::run(options),
+        CliCommand::Start(options) => live::run(*options),
         CliCommand::Logs { path, list } => show_logs(path, list),
         CliCommand::AudioCheck => audio_check::run(),
         CliCommand::CursorDemo { snapshots, tour, frames, idle } => {
@@ -381,15 +359,8 @@ fn capture_once(path: &std::path::Path, max_width: u32) -> anyhow::Result<()> {
 
 #[cfg(not(target_os = "macos"))]
 fn main() -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::run(Cli::parse())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = Cli::parse();
-        anyhow::bail!("OpenSkyDrive only runs on macOS")
-    }
+    let _ = Cli::parse();
+    anyhow::bail!("OpenSkyDrive only runs on macOS")
 }
 
 #[cfg(test)]

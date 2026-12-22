@@ -407,6 +407,194 @@ pub fn front_window_document() -> Result<Option<String>, InspectError> {
     Ok(web_area_address(&application, &window))
 }
 
+/// Most elements looked at while collecting a page's player and transcript.
+const MAX_PAGE_ELEMENTS: usize = 6000;
+
+/// The frontmost window's title, frame and address, and the sliders, buttons and texts of
+/// its page in document order, read within `budget`: enough to tell what a video player
+/// shows and to find an open transcript. Long sections that never hold either (comments,
+/// recommendations) are skipped. Text fields are never read.
+///
+/// # Errors
+/// Returns an error when Accessibility permission is missing or no app is frontmost.
+pub fn read_front_page(budget: Duration) -> Result<crate::video::FrontPage, InspectError> {
+    expose_accessibility_of_front_app();
+    let (app, application) = frontmost_application()?;
+    let deadline = Instant::now() + budget;
+    let window =
+        attribute(&application, "AXFocusedWindow").and_then(|value| value.downcast::<AXUIElement>().ok());
+    let mut page = crate::video::FrontPage {
+        app_name: app.name,
+        bundle_id: app.bundle_id,
+        process_id: app.process_id,
+        ..crate::video::FrontPage::default()
+    };
+    let Some(window) = window else { return Ok(page) };
+    page.window_title = text_attribute(&window, "AXTitle").filter(|title| !title.trim().is_empty());
+    page.window_frame = frame(&window);
+    page.address = text_attribute(&window, "AXDocument").or_else(|| web_area_address(&application, &window));
+    // Depth first, so the items come in the page's order, which pairs a transcript's times
+    // with their words.
+    let mut stack = vec![CFRetained::from(&*window)];
+    let mut looked_at = 0;
+    while let Some(element) = stack.pop() {
+        looked_at += 1;
+        if looked_at > MAX_PAGE_ELEMENTS || Instant::now() >= deadline {
+            page.is_partial = true;
+            break;
+        }
+        let role = text_attribute(&element, "AXRole").unwrap_or_default();
+        match role.as_str() {
+            "AXSlider" => page.items.push(crate::video::PageItem {
+                role: "Slider".to_owned(),
+                title: named(&element),
+                value: text_attribute(&element, "AXValue"),
+                value_text: text_attribute(&element, "AXValueDescription"),
+                max_value: text_attribute(&element, "AXMaxValue"),
+                frame: frame(&element),
+                dom_id: None,
+            }),
+            // The id tells YouTube's skip button from any other.
+            "AXButton" => page.items.push(with_ad_sign_frame(
+                &element,
+                crate::video::PageItem {
+                    role: "Button".to_owned(),
+                    title: named(&element),
+                    dom_id: text_attribute(&element, "AXDOMIdentifier").filter(|id| !id.is_empty()),
+                    ..crate::video::PageItem::default()
+                },
+            )),
+            "AXStaticText" => page.items.push(with_ad_sign_frame(
+                &element,
+                crate::video::PageItem {
+                    role: "StaticText".to_owned(),
+                    value: text_attribute(&element, "AXValue"),
+                    ..crate::video::PageItem::default()
+                },
+            )),
+            // Never a text field's value: it may hold what the person is typing.
+            "AXTextField" | "AXTextArea" | "AXSecureTextField" | "AXComboBox" => continue,
+            "AXGroup" => {
+                let id = text_attribute(&element, "AXDOMIdentifier").unwrap_or_default();
+                if crate::video::is_skipped_section(&id) {
+                    continue;
+                }
+                // Only ad interface sections are kept: the id is already read, so this costs
+                // nothing, and other groups would only crowd the items.
+                if crate::video::is_ad_mark(&id) {
+                    page.items.push(crate::video::PageItem {
+                        role: "Group".to_owned(),
+                        frame: frame(&element),
+                        dom_id: Some(id),
+                        ..crate::video::PageItem::default()
+                    });
+                }
+            }
+            _ => {}
+        }
+        // Reversed onto the stack, so the first child is read next.
+        stack.extend(child_elements(&element).into_iter().rev());
+    }
+    Ok(page)
+}
+
+/// `item` with the frame of `element` when it may be a sign of an ad: where it lies tells an
+/// ad in the player from a sponsored card beside it. Other items go without, which saves two
+/// queries for each of the page's many texts.
+fn with_ad_sign_frame(element: &AXUIElement, item: crate::video::PageItem) -> crate::video::PageItem {
+    if crate::video::is_ad_sign(&item) {
+        crate::video::PageItem { frame: frame(element), ..item }
+    } else {
+        item
+    }
+}
+
+/// Presses the skip button of an ad on the front window's page through Accessibility
+/// (`AXPress`), so nothing moves the pointer or types. The button is the first one, in the
+/// page's order, that [`crate::video::is_skip_item`] matches, or the button around a text it
+/// matches. When `player` (the player's frame, from [`crate::video::player_of`]) is known,
+/// only a button whose centre lies inside it is pressed, so a sponsored card beside the
+/// player is never clicked; a button whose frame cannot be read is then passed over.
+/// Nothing is pressed unless `may_press` accepts the front app's bundle id and the page's
+/// address, both read in this same call. Searching stops at `budget`.
+///
+/// # Errors
+/// Returns an error when Accessibility permission is missing or no app is frontmost.
+pub fn press_skip_button(
+    budget: Duration,
+    player: Option<Frame>,
+    may_press: &dyn Fn(Option<&str>, Option<&str>) -> bool,
+) -> Result<crate::video::SkipPress, InspectError> {
+    use crate::video::{PageItem, SkipPress, is_skip_item, is_skipped_section};
+    let (app, application) = frontmost_application()?;
+    let deadline = Instant::now() + budget;
+    let window =
+        attribute(&application, "AXFocusedWindow").and_then(|value| value.downcast::<AXUIElement>().ok());
+    let Some(window) = window else { return Ok(SkipPress::NotAllowed) };
+    let address = text_attribute(&window, "AXDocument").or_else(|| web_area_address(&application, &window));
+    if !may_press(app.bundle_id.as_deref(), address.as_deref()) {
+        return Ok(SkipPress::NotAllowed);
+    }
+    // Each element comes with the nearest button around it, which a matching text presses.
+    let mut stack: Vec<(CFRetained<AXUIElement>, Option<CFRetained<AXUIElement>>)> = vec![(window, None)];
+    let mut looked_at = 0;
+    while let Some((element, around)) = stack.pop() {
+        looked_at += 1;
+        if looked_at > MAX_PAGE_ELEMENTS || Instant::now() >= deadline {
+            break;
+        }
+        let role = text_attribute(&element, "AXRole").unwrap_or_default();
+        let target = match role.as_str() {
+            "AXButton" => {
+                let item = PageItem {
+                    role: "Button".to_owned(),
+                    title: named(&element),
+                    dom_id: text_attribute(&element, "AXDOMIdentifier").filter(|id| !id.is_empty()),
+                    ..PageItem::default()
+                };
+                is_skip_item(&item).then(|| element.clone())
+            }
+            "AXStaticText" => {
+                let item = PageItem {
+                    role: "StaticText".to_owned(),
+                    value: text_attribute(&element, "AXValue"),
+                    ..PageItem::default()
+                };
+                if is_skip_item(&item) { around.clone() } else { None }
+            }
+            // Never a text field's value: it may hold what the person is typing.
+            "AXTextField" | "AXTextArea" | "AXSecureTextField" | "AXComboBox" => continue,
+            "AXGroup" => {
+                let id = text_attribute(&element, "AXDOMIdentifier").unwrap_or_default();
+                if is_skipped_section(&id) {
+                    continue;
+                }
+                None
+            }
+            _ => None,
+        };
+        let target = target.filter(|button| {
+            player.is_none_or(|player| frame(button).is_some_and(|at| crate::video::is_inside(at, player)))
+        });
+        if let Some(button) = target {
+            // SAFETY: a valid element and the name of a standard action.
+            let status = unsafe { button.perform_action(&CFString::from_str("AXPress")) };
+            return Ok(if status == AXError::Success { SkipPress::Pressed } else { SkipPress::Refused });
+        }
+        let around = if role == "AXButton" { Some(element.clone()) } else { around };
+        // Reversed onto the stack, so the first child is read next.
+        stack.extend(child_elements(&element).into_iter().rev().map(|child| (child, around.clone())));
+    }
+    Ok(SkipPress::NotFound)
+}
+
+/// An element's title, else its description.
+fn named(element: &AXUIElement) -> Option<String> {
+    text_attribute(element, "AXTitle")
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| text_attribute(element, "AXDescription"))
+}
+
 /// Most elements looked at while searching a window for its web page.
 const MAX_WEB_AREA_SEARCH: usize = 400;
 
@@ -495,18 +683,23 @@ struct Budget {
 }
 
 impl Budget {
+    fn is_timed_out(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
     fn is_spent(&self) -> bool {
-        self.elements == 0 || Instant::now() >= self.deadline
+        self.elements == 0 || self.is_timed_out()
     }
 }
 
 fn read_element(element: &AXUIElement, depth: usize, budget: &mut Budget) -> Element {
     budget.elements = budget.elements.saturating_sub(1);
-    let role = text_attribute(element, "AXRole").unwrap_or_else(|| "AXUnknown".to_owned());
-    // Each read can wait for the app. Once the budget is spent nothing more is asked, and
+    // Each read can wait for the app. Once the deadline passes nothing more is asked, and
     // everything is read before the children so no queries remain when the walk unwinds.
-    let read =
-        |name: &str, budget: &Budget| if budget.is_spent() { None } else { text_attribute(element, name) };
+    let read = |name: &str, budget: &Budget| {
+        if budget.is_timed_out() { None } else { text_attribute(element, name) }
+    };
+    let role = read("AXRole", budget).unwrap_or_else(|| "AXUnknown".to_owned());
     let title = read("AXTitle", budget)
         .filter(|title| !title.trim().is_empty())
         .or_else(|| read("AXDescription", budget));
@@ -515,7 +708,7 @@ fn read_element(element: &AXUIElement, depth: usize, budget: &mut Budget) -> Ele
     // A text field whose subrole could not be read (the app did not answer) may be a
     // password field: its value is left unread too, rather than risk it. Most plain fields
     // have no subrole at all, and that is an answer.
-    let subrole = if budget.is_spent() { Subrole::Unread } else { subrole(element) };
+    let subrole = if budget.is_timed_out() { Subrole::Unread } else { subrole(element) };
     let is_secure = role == "AXSecureTextField"
         || matches!(&subrole, Subrole::Named(name) if name == "AXSecureTextField");
     // A role that was not read either ("AXUnknown") could be a text field too.
@@ -523,7 +716,7 @@ fn read_element(element: &AXUIElement, depth: usize, budget: &mut Budget) -> Ele
         matches!(role.as_str(), "AXTextField" | "AXUnknown") && matches!(subrole, Subrole::Unread);
     let value = if is_secure || is_unanswered { None } else { read("AXValue", budget) };
     let role = if is_secure { "AXSecureTextField".to_owned() } else { role };
-    let frame = if budget.is_spent() { None } else { frame(element) };
+    let frame = if budget.is_timed_out() { None } else { frame(element) };
     let children = if depth >= MAX_DEPTH || budget.is_spent() {
         Vec::new()
     } else {
@@ -682,4 +875,25 @@ fn frame(element: &AXUIElement) -> Option<Frame> {
             && extent.value(AXValueType::CGSize, NonNull::from(&mut size).cast::<c_void>())
     };
     is_read.then_some(Frame { x: origin.x, y: origin.y, width: size.width, height: size.height })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_allows_attributes_on_last_element_before_deadline() {
+        let mut budget = Budget { elements: 1, deadline: Instant::now() + Duration::from_secs(60) };
+        assert!(!budget.is_timed_out());
+        assert!(!budget.is_spent());
+
+        budget.elements = budget.elements.saturating_sub(1);
+        assert!(!budget.is_timed_out());
+        assert!(budget.is_spent());
+
+        let deadline = Instant::now().checked_sub(Duration::from_millis(1)).unwrap_or_else(Instant::now);
+        let expired = Budget { elements: 10, deadline };
+        assert!(expired.is_timed_out());
+        assert!(expired.is_spent());
+    }
 }

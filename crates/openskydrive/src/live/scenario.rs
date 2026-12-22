@@ -87,6 +87,7 @@ impl Harness {
             is_menu_open: AtomicBool::new(false),
             menu_seen: AtomicU64::new(0),
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
+            tutor_mode: osd_engine::tutor_mode::SharedTutorMode::default(),
         });
         let (work, work_queue) = mpsc::channel();
         let (signals, signal_queue) = mpsc::channel();
@@ -115,6 +116,8 @@ impl Harness {
             is_reply_interrupted: false,
             captions: None,
             meter: Arc::default(),
+            board: None,
+            instructed_tutor_mode: None,
         };
         std::thread::spawn(move || {
             let _ = ended.send(conductor.run(signal_queue));
@@ -260,6 +263,93 @@ mod tests {
     }
 
     #[test]
+    fn a_board_call_goes_to_the_worker_and_its_result_is_awaited() {
+        let arguments = r#"{"action":"open","title":"TCP"}"#.to_owned();
+        Harness::start(&[]).play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            event(EngineEvent::ToolCall {
+                call_id: "b1".to_owned(),
+                name: osd_board::TOOL_NAME.to_owned(),
+                arguments: arguments.clone(),
+            }),
+            Step::Work(Work::Tool {
+                call_id: "b1".to_owned(),
+                name: osd_board::TOOL_NAME.to_owned(),
+                arguments,
+                turn: 0,
+            }),
+            Step::Check("its result is awaited", |shared| shared.is_reply_expected.load(Ordering::SeqCst)),
+            Step::Quiet,
+        ]);
+    }
+
+    fn board_call(call_id: &str, arguments: &str) -> Step {
+        event(EngineEvent::ToolCall {
+            call_id: call_id.to_owned(),
+            name: osd_board::TOOL_NAME.to_owned(),
+            arguments: arguments.to_owned(),
+        })
+    }
+
+    fn board_work(call_id: &str, arguments: &str, turn: u64) -> Step {
+        Step::Work(Work::Tool {
+            call_id: call_id.to_owned(),
+            name: osd_board::TOOL_NAME.to_owned(),
+            arguments: arguments.to_owned(),
+            turn,
+        })
+    }
+
+    #[test]
+    fn a_board_call_from_a_stopped_reply_keeps_its_old_turn_and_awaits_no_result() {
+        let arguments = r#"{"action":"add","blocks":[{"type":"text","text":"late"}]}"#;
+        let mut harness = Harness::start(&[]);
+        harness.play(then(
+            vec![
+                event(EngineEvent::Ready),
+                Step::Work(Work::Picture),
+                event(EngineEvent::ResponseStarted { is_cancelled: false }),
+                Step::Send(Signal::StopKey),
+            ],
+            interruption(),
+        ));
+        // The stopped reply's board call is handed over with its own turn, so the worker
+        // answers it as interrupted instead of drawing on a board the stop just hid.
+        harness.play(vec![
+            board_call("b1", arguments),
+            board_work("b1", arguments, 0),
+            Step::Check("the stopped call awaits no result", |shared| {
+                !shared.is_reply_expected.load(Ordering::SeqCst)
+            }),
+            reply_done("cancelled"),
+            // The next reply's board calls belong to the new turn.
+            board_call("b2", arguments),
+            board_work("b2", arguments, 1),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
+    fn a_board_call_is_not_an_action_on_the_computer() {
+        let arguments = r#"{"action":"close"}"#;
+        let mut harness = Harness::start(&[]);
+        harness.play(vec![
+            event(EngineEvent::Ready),
+            Step::Work(Work::Picture),
+            event(EngineEvent::ResponseStarted { is_cancelled: false }),
+            board_call("b1", arguments),
+            board_work("b1", arguments, 0),
+            Step::Check("its result is awaited", |shared| shared.is_reply_expected.load(Ordering::SeqCst)),
+            Step::Check("nothing is held or running", |shared| {
+                !shared.is_held.load(Ordering::SeqCst) && !shared.is_executing.load(Ordering::SeqCst)
+            }),
+            Step::Quiet,
+        ]);
+    }
+
+    #[test]
     fn the_stop_key_cancels_the_reply_lets_go_and_looks_again() {
         let mut harness = Harness::start(&[]);
         harness.play(then(
@@ -387,13 +477,17 @@ mod tests {
 
     #[test]
     fn a_session_the_service_rejects_ends_without_the_key() {
-        Harness::start(&[]).play(vec![
+        let mut harness = Harness::start(&[]);
+        harness.play(vec![
             event(EngineEvent::Error("invalid key sk-test-123456789".to_owned())),
+            Step::LetGo,
             Step::Ends(Ending::Failed(format!(
                 "the service rejected the session: {}",
                 batch::without_key("invalid key sk-test-123456789")
             ))),
+            Step::Check("the running command is told to stop", |shared| shared.cancel.load(Ordering::SeqCst)),
         ]);
+        assert!(harness.is_shutting_down.load(Ordering::SeqCst), "nothing new may start");
     }
 
     #[test]
@@ -421,7 +515,8 @@ mod tests {
 
     #[test]
     fn with_exit_when_idle_a_reply_without_commands_ends_the_session() {
-        Harness::start(&["--exit-when-idle", "--linger", "0"]).play(vec![
+        let mut harness = Harness::start(&["--exit-when-idle", "--linger", "0"]);
+        harness.play(vec![
             event(EngineEvent::Ready),
             Step::Work(Work::Picture),
             event(EngineEvent::ResponseStarted { is_cancelled: false }),
@@ -431,18 +526,25 @@ mod tests {
             Step::Quiet,
             event(EngineEvent::ResponseStarted { is_cancelled: false }),
             reply_done("completed"),
+            Step::LetGo,
             Step::Ends(Ending::Exit(0)),
+            Step::Check("the running command is told to stop", |shared| shared.cancel.load(Ordering::SeqCst)),
         ]);
+        assert!(harness.is_shutting_down.load(Ordering::SeqCst), "nothing new may start");
     }
 
     #[test]
     fn with_exit_when_idle_a_service_error_with_nothing_running_ends_it() {
-        Harness::start(&["--exit-when-idle"]).play(vec![
+        let mut harness = Harness::start(&["--exit-when-idle"]);
+        harness.play(vec![
             event(EngineEvent::Ready),
             Step::Work(Work::Picture),
             event(EngineEvent::Error("rate limited".to_owned())),
+            Step::LetGo,
             Step::Ends(Ending::Exit(1)),
+            Step::Check("the running command is told to stop", |shared| shared.cancel.load(Ordering::SeqCst)),
         ]);
+        assert!(harness.is_shutting_down.load(Ordering::SeqCst), "nothing new may start");
     }
 
     #[test]

@@ -10,6 +10,7 @@
 
 #[cfg(test)]
 mod scenario;
+mod tutor;
 mod wake_listener;
 
 use crate::StartOptions;
@@ -17,31 +18,29 @@ use crate::batch::{self, CallLog};
 use crate::doctor::{MicrophoneAccess, microphone_access};
 use crate::gate;
 use crate::reply_setting;
-use crate::live_shared::{
-    CONFIRM_WAIT, Capture, Conductor, Ending, ExecutingGuard, HiddenApp, Locator, Worker, HEALTHY_CONNECTION, MAX_PLAYBACK_WAIT, MAX_REFUSALS, SETTLE,
-    SETTLE_POLL, Shared, Signal, WORDS_TIMEOUT, Work, cursor_target, print_line, release,
-    exit_process, spawn_cursor_mood, spawn_network, spawn_screen_watch,
-};
 use crate::runner::{self, IS_SHUTTING_DOWN, SharedExecutor, lock};
 use crate::session_log;
 use crate::task_words;
+use crate::tutor_setting;
 use crate::waiting;
 use anyhow::Context;
 use core_graphics::display::CGDisplay;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use osd_capture::macos::ScreenCapturer;
-use osd_capture::{CaptureError, ChangeDetector, Frame, Region, SettleRule, Settler};
+use osd_capture::{ChangeDetector, Frame, SettleRule, Settler};
 use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line};
 use osd_engine::locate::LocateClient;
 use osd_engine::protocol::SessionSettings;
 use osd_engine::realtime::{ApiKey, RealtimeConfig, SessionEnd};
 use osd_engine::reply_mode::{self, ReplyMode, SharedReplyMode};
 use osd_engine::task_desk::{Nudge, TaskDesk};
+use osd_engine::tutor_mode::{self, SharedTutorMode, TutorMode};
 use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
 use osd_input::macos::{CgSink, main_display_geometry, monitor_keys};
 use osd_input::{Executor, ExecutorConfig, PersonKey, PictureGeometry};
-use osd_overlay::OverlayHandle;
+use osd_overlay::cursor::Signals as MoodSignals;
+use osd_overlay::{Mood, OverlayHandle};
 use std::collections::HashMap;
 use std::io::Write;
 use std::process::Command as Process;
@@ -50,6 +49,13 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+/// How long a `board` call waits for the page to draw and answer.
+const BOARD_WAIT: Duration = Duration::from_secs(3);
+
+/// Time for the screen to settle after earlier lines of a call, before a lookup.
+const SETTLE: Duration = Duration::from_millis(350);
+/// How long the confirm chip waits for the person before no answer counts as no.
+const CONFIRM_WAIT: Duration = Duration::from_secs(15);
 /// How much of a chess answer goes into the session log: the move and how to play it.
 const CHESS_LOG_CHARS: usize = 120;
 /// Longest wait for the opponent's reply after a chess move played for the model.
@@ -78,9 +84,17 @@ const PICKER_CHANGED_SQUARES: usize = 3;
 const CHESS_GAME_AWAKE: Duration = Duration::from_secs(180);
 /// `last_chess_call` before any chess move.
 const NO_CHESS_CALL: u64 = u64::MAX;
+/// Time between two looks at the screen while waiting for it to stop changing.
+const SETTLE_POLL: Duration = Duration::from_millis(60);
+/// A connection that lasted at least this long counts as having worked; one that ended
+/// sooner counts as a failed attempt.
+const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
+/// How long to wait for the words of a sound heard during a pause before treating it as
+/// a request.
+const WORDS_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a look at the running task is put off while the person speaks or the model is
 /// busy.
-pub(crate) const TASK_RETRY: Duration = Duration::from_secs(5);
+const TASK_RETRY: Duration = Duration::from_secs(5);
 /// What the model is told when the person stopped the task by word or from the menu.
 const STOPPED: &str =
     "The person stopped the task. Confirm it in two or three words, and do nothing more for it.";
@@ -91,13 +105,139 @@ const MENU_CLICK_WAIT: Duration = Duration::from_millis(300);
 const MENU_CLICK_SLACK: Duration = Duration::from_millis(100);
 
 /// What the model is told when the person took over the keyboard or mouse during a task.
-pub(crate) const TAKEN_OVER: &str = "The person took over the keyboard or mouse, so the task is paused. Say \"Paused, you have the Mac\" and nothing more, and do nothing until they say to continue.";
+const TAKEN_OVER: &str = "The person took over the keyboard or mouse, so the task is paused. Say \"Paused, you have the Mac\" and nothing more, and do nothing until they say to continue.";
 /// What the model is told when the person paused the task.
 const PAUSED: &str =
     "The person paused the task. Say \"Paused\" and nothing more, and do nothing until they say to continue.";
 
 /// How many characters at the end of a reply are looked at for a question.
 const QUESTION_TAIL: usize = 120;
+/// Longest wait for queued speech to finish playing before `--exit-when-idle` exits.
+const MAX_PLAYBACK_WAIT: Duration = Duration::from_secs(120);
+
+/// Work for the worker thread. `turn` is the turn the work belongs to.
+#[derive(Debug, Clone, PartialEq)]
+enum Work {
+    Line {
+        call_id: String,
+        line: String,
+        turn: u64,
+    },
+    Finish {
+        call_id: String,
+        turn: u64,
+        is_complete: bool,
+    },
+    /// The batch was cut off; drop its state and release what it held.
+    Abort {
+        call_id: String,
+    },
+    Picture,
+    /// The session was renewed: forget open batches and let go of everything.
+    Reset,
+    /// Send a picture if the screen changed by itself and nothing is running.
+    Watch,
+    /// Send typed text, after any picture queued before it.
+    Say(String),
+    /// Ask for a reply to what the person said, after any picture queued before it.
+    Reply,
+    /// Call a tool of an added app.
+    Tool {
+        call_id: String,
+        name: String,
+        arguments: String,
+        turn: u64,
+    },
+    /// Remind the model of its task with this text from the app, and ask it to reply.
+    Nudge(String),
+    /// Ask the model to tell the person how the task stands, with this text from the app.
+    /// Unlike a reminder it is sent even when the task no longer runs: that is the news.
+    Tell {
+        text: String,
+        turn: u64,
+    },
+}
+
+/// What the conductor reacts to.
+enum Signal {
+    /// Something from the model.
+    Engine(EngineEvent),
+    /// The person made the stop gesture on the keyboard.
+    StopKey,
+    /// The connection ended and a new session is being started.
+    Reconnecting,
+    /// The person typed or clicked while a task ran, at this session time: they took over,
+    /// unless the click was on the app's own menu.
+    TakenOver { at: Duration },
+    /// The menu's "Pause Task" or "Resume Task", with the task as the menu showed it.
+    TaskToggle(crate::status_item::TaskShown),
+    /// The menu's "Stop Task".
+    TaskStop,
+    /// Time to look at the running task again: its next round may be due, or a reminder
+    /// was put off while the person spoke or the model was busy.
+    TaskCheck,
+    /// The words of a piece of speech heard during a pause did not arrive in time.
+    WordsOverdue(String),
+    /// The assistant went to sleep (`--wake-word`): stop talking and acting.
+    Asleep,
+    /// Something the session cannot go on without failed: stop everything, let go of
+    /// every key and button, and end with this reason.
+    Failed(String),
+}
+
+/// State shared between the conductor and the worker.
+struct Shared {
+    /// When the chess tool was last called, in milliseconds since the session began, or
+    /// [`NO_CHESS_CALL`].
+    last_chess_call: AtomicU64,
+    /// How many times the model was told to carry on a chess game since its last move.
+    chess_nudges: AtomicU32,
+    /// The turn of the last chess call: once the person has spoken since, the model is not
+    /// told to carry on.
+    chess_turn: AtomicU64,
+    /// The person stopped: the next chess call forgets the game it was playing.
+    is_chess_stopped: AtomicBool,
+    /// Set when the person presses a key; cleared when a new batch begins.
+    has_person_typed: AtomicBool,
+    /// True while a command is being carried out.
+    is_executing: AtomicBool,
+    /// True while a screen check is waiting in the worker's queue.
+    is_watch_queued: AtomicBool,
+    /// True while the assistant is paused because of a sound: no new command may start.
+    is_held: AtomicBool,
+    /// True from the moment a reply is known to be coming until it starts.
+    is_reply_expected: AtomicBool,
+    /// True while the model is producing a reply. Kept for the cursor.
+    is_replying: AtomicBool,
+    /// True from the start of a sound in the microphone until it ends. Kept for the cursor.
+    is_person_speaking: AtomicBool,
+    /// How loud the microphone last was, from 0 to 1, as the bits of an `f32`.
+    microphone_level: AtomicU32,
+    /// True while a position is being looked up. Kept for the cursor.
+    is_looking: AtomicBool,
+    /// True while the assistant waits for its name (`--wake-word`): nothing from the
+    /// microphone or the screen is sent.
+    is_asleep: AtomicBool,
+    inputs: UnboundedSender<EngineInput>,
+    turn: AtomicU64,
+    /// Set while the executor should stop what it is doing.
+    cancel: Arc<AtomicBool>,
+    /// The task being worked on, and what the model was told about it.
+    task: Mutex<TaskDesk>,
+    /// When the session began; task times count from here.
+    started: Instant,
+    /// True while the menu-bar menu is open.
+    is_menu_open: AtomicBool,
+    /// When the menu last opened or closed, in milliseconds of session time plus one; zero
+    /// when it never has.
+    menu_seen: AtomicU64,
+    /// Whether replies are spoken or written, as the menu or the model last set it. Each
+    /// reply request reads it.
+    reply_mode: SharedReplyMode,
+    /// How readily the model teaches on the board, as the menu or the model last set it.
+    tutor_mode: SharedTutorMode,
+}
+
 impl Shared {
     /// Records that the menu-bar menu opened or closed.
     fn on_menu_shown(&self, is_open: bool) {
@@ -108,7 +248,7 @@ impl Shared {
 
     /// True when a click at session time `at` was on the menu-bar menu: it is open, or it
     /// opened or closed just around then.
-    pub(crate) fn is_menu_click(&self, at: Duration) -> bool {
+    fn is_menu_click(&self, at: Duration) -> bool {
         if self.is_menu_open.load(Ordering::SeqCst) {
             return true;
         }
@@ -116,6 +256,26 @@ impl Shared {
             0 => false,
             seen => Duration::from_millis(seen - 1) + MENU_CLICK_SLACK >= at,
         }
+    }
+
+    fn turn(&self) -> u64 {
+        self.turn.load(Ordering::SeqCst)
+    }
+
+    fn send(&self, input: EngineInput) {
+        // A closed channel means the session is over and the process is about to exit.
+        let _ = self.inputs.send(input);
+    }
+
+    /// The task desk. A panic while it was held cannot leave it half changed in a way that
+    /// matters more than losing the task, so a poisoned lock is used as it is.
+    fn task(&self) -> MutexGuard<'_, TaskDesk> {
+        self.task.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The time since the session began, the clock of its tasks.
+    fn now(&self) -> Duration {
+        self.started.elapsed()
     }
 
     /// Notes that a chess game is going on, so waiting for the opponent does not count as
@@ -134,7 +294,7 @@ impl Shared {
 
     /// The text to give a model that went quiet while a chess game is going on, at most
     /// [`CHESS_NUDGES`] times in a row.
-    pub(crate) fn chess_nudge(&self) -> Option<String> {
+    fn chess_nudge(&self) -> Option<String> {
         // Once the person has spoken since the last chess call, what to do is theirs to say.
         if !self.is_chess_game_going_on()
             || self.turn() != self.chess_turn.load(Ordering::SeqCst)
@@ -186,6 +346,13 @@ fn exit_on_failure(reason: &str) -> ! {
         show(batch::without_key(reason));
     }
     exit_process(1)
+}
+
+/// Ends the app, and with it the added MCP servers: they run in their own process groups,
+/// so they would otherwise live on.
+fn exit_process(status: i32) -> ! {
+    osd_mcp::kill_all();
+    std::process::exit(status)
 }
 
 pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()> {
@@ -255,6 +422,11 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         overlay.set_visible_in_recordings(true);
     }
     overlay.set_cursor_enabled(!options.no_cursor);
+    // Its page loads now, so the first `open` draws at once.
+    let board = osd_board::install(mtm, osd_board::Placement::Screen);
+    if board.is_none() {
+        session_log::record("board", "off: no screen or no page");
+    }
     // The cursor starts where the pointer is; from then on it goes where the assistant acts.
     match lock(&executor).pointer_in_picture() {
         Ok(pointer) => overlay.set_cursor(pointer),
@@ -290,8 +462,10 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         } else {
             reply_setting::load()
         }),
+        tutor_mode: SharedTutorMode::new(tutor_setting::load()),
     });
     session_log::record("reply mode", shared.reply_mode.get().word());
+    session_log::record("tutor mode", shared.tutor_mode.get().word());
     let (signals, signal_queue) = mpsc::channel();
 
     let is_ready = Arc::new(AtomicBool::new(false));
@@ -308,7 +482,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         Some(start_audio(&shared, Arc::clone(&is_ready), !options.no_echo_cancellation, microphone_route)?)
     };
     let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
-    spawn_cursor_mood(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback), MOOD_INTERVAL);
+    spawn_cursor_mood(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback));
     spawn_task_hud(overlay, Arc::clone(&shared));
     let captions = spawn_reply_captions(overlay, f64::from(width), f64::from(height));
 
@@ -359,6 +533,38 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     });
     // After the added tools' note: this is the app's own tool.
     tools.push(reply_mode::tool_spec());
+    // Lessons need the board to show them and a planner to write them.
+    let planner = (board.is_some() && !options.lesson_model.trim().is_empty()).then(|| tutor::Planner {
+        api_key: api_key.clone(),
+        model: options.lesson_model.trim().to_owned(),
+        effort: Some(options.lesson_effort.clone()).filter(|effort| effort != "default"),
+        meter: Arc::clone(&meter),
+        client: LocateClient::new(),
+    });
+    if board.is_some() {
+        let (description, parameters) = osd_board::spec(planner.is_some());
+        tools.push(osd_engine::protocol::ToolSpec {
+            name: osd_board::TOOL_NAME.to_owned(),
+            description,
+            parameters,
+        });
+        // Only with the tool: a model told to teach on a board it cannot call would try anyway.
+        // Without a planner there is no tutor mode section, so a default rule says when.
+        model_instructions
+            .push_str(&instructions::board_notes(planner.is_some().then(|| shared.tutor_mode.get())));
+    }
+    if planner.is_some() {
+        let (description, parameters) = osd_board::lesson::explain_spec();
+        tools.push(osd_engine::protocol::ToolSpec {
+            name: osd_board::lesson::EXPLAIN_TOOL.to_owned(),
+            description,
+            parameters,
+        });
+        tools.push(tutor_mode::tool_spec());
+    }
+    // The mode the instructions were written for; a renewed session reuses them, so a later
+    // change is told to it as a note.
+    let instructed_tutor_mode = planner.is_some().then(|| shared.tutor_mode.get());
     let config = RealtimeConfig {
         api_key,
         model: options.model.clone(),
@@ -380,8 +586,6 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         Arc::clone(&executor),
         Arc::clone(&shared.cancel),
         signals.clone(),
-        &IS_SHUTTING_DOWN,
-        exit_on_failure,
     );
 
     let (work, work_queue) = mpsc::channel();
@@ -399,9 +603,20 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         toolbox: toolbox.map(std::cell::RefCell::new),
         chess,
         chess_watch: std::cell::RefCell::default(),
-        pre: mac_pre_execute,
-        _hooks: std::marker::PhantomData,
+        board,
+        planner,
+        lesson: std::cell::RefCell::default(),
+        paused_video: std::cell::RefCell::default(),
+        paused_frame: std::cell::RefCell::default(),
+        lesson_rest: std::cell::RefCell::default(),
+        drill: std::cell::RefCell::default(),
+        closer_looks: std::cell::RefCell::default(),
+        last_k_press: std::cell::Cell::new(None),
+        is_pressing_own_k: std::cell::Cell::new(false),
     };
+    if worker.planner.is_some() {
+        tutor::warm_up_text_reader();
+    }
     std::thread::spawn(move || worker.run(work_queue));
     if let Some(phrase) = wake_phrase {
         let listener = wake_listener::WakeListener::start(
@@ -437,13 +652,16 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         is_reply_interrupted: false,
         captions: Some(captions),
         meter: Arc::clone(&meter),
+        board,
+        instructed_tutor_mode,
     };
     let is_cursor_shown = !conductor.options.no_cursor;
     let should_check_for_update = !conductor.options.no_update_check;
     let menu_cancel = Arc::clone(&conductor.shared.cancel);
     let menu_shared = Arc::clone(&conductor.shared);
     let can_speak = !conductor.options.no_audio;
-    std::thread::spawn(move || conductor.run(signal_queue).end_process(exit_on_failure));
+    let can_tutor = conductor.instructed_tutor_mode.is_some();
+    std::thread::spawn(move || conductor.run(signal_queue).end_process());
 
     let newer_version = Arc::new(std::sync::OnceLock::new());
     if should_check_for_update {
@@ -479,6 +697,19 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
                 }
             }),
             can_speak,
+            tutor_mode: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move || shared.tutor_mode.get()
+            }),
+            on_tutor_mode: Box::new({
+                let shared = Arc::clone(&menu_shared);
+                move |mode| {
+                    if can_tutor && switch_tutor_mode(&shared, mode, "the menu") {
+                        shared.send(EngineInput::Context(tutor_mode::changed_note(mode)));
+                    }
+                }
+            }),
+            can_tutor,
             on_stop: Box::new({
                 let signals = signals.clone();
                 let shared = Arc::clone(&menu_shared);
@@ -685,6 +916,44 @@ fn start_key_monitor(
 /// How often the cursor's mood and voice level are brought up to date: about 30 times a
 /// second, so the level moves with the syllables.
 const MOOD_INTERVAL: Duration = Duration::from_millis(33);
+/// The smallest change of level worth sending to the overlay.
+const LEVEL_STEP: f64 = 0.02;
+
+/// Keeps the cursor showing what the assistant is doing: listening as soon as the person is
+/// heard, otherwise looking, acting, speaking, thinking or idle.
+fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Option<osd_audio::Playback>) {
+    std::thread::spawn(move || {
+        let mut shown = Mood::default();
+        let (mut level, mut sent_level) = (0.0, 0.0);
+        loop {
+            std::thread::sleep(MOOD_INTERVAL);
+            let mood = Mood::from_signals(MoodSignals {
+                is_person_heard: shared.is_person_speaking.load(Ordering::SeqCst)
+                    || shared.is_held.load(Ordering::SeqCst),
+                is_looking: shared.is_looking.load(Ordering::SeqCst),
+                is_acting: shared.is_executing.load(Ordering::SeqCst),
+                is_speaking: playback.as_ref().is_some_and(osd_audio::Playback::is_active),
+                is_thinking: shared.is_replying.load(Ordering::SeqCst)
+                    || shared.is_reply_expected.load(Ordering::SeqCst),
+            });
+            if mood != shown {
+                shown = mood;
+                overlay.set_cursor_mood(mood);
+            }
+            let heard = match mood {
+                Mood::Listening => f32::from_bits(shared.microphone_level.load(Ordering::Relaxed)),
+                Mood::Speaking => playback.as_ref().map_or(0.0, osd_audio::Playback::level),
+                _ => 0.0,
+            };
+            level = osd_overlay::cursor::follow_level(level, f64::from(heard));
+            if (level - sent_level).abs() >= LEVEL_STEP || (level == 0.0 && sent_level != 0.0) {
+                sent_level = level;
+                overlay.set_cursor_level(level);
+            }
+        }
+    });
+}
+
 /// How long `fill #N` waits for the clicked field to report the typing focus.
 const FOCUS_WAIT: Duration = Duration::from_millis(600);
 
@@ -750,15 +1019,42 @@ fn switch_reply_mode(shared: &Shared, mode: ReplyMode, by: &str) -> bool {
         return false;
     }
     session_log::record("reply mode", &format!("{} by {by}", mode.word()));
-    if let Err(error) = reply_setting::save(mode) {
+    if let Err(error) = reply_setting::save(|| shared.reply_mode.get()) {
         tracing::warn!(%error, "the reply mode could not be saved");
     }
     true
 }
 
+/// Sets the tutor mode, at the request of `by`, and keeps the choice for the next launch.
+/// Returns true when it changed.
+fn switch_tutor_mode(shared: &Shared, mode: TutorMode, by: &str) -> bool {
+    if !shared.tutor_mode.set(mode) {
+        return false;
+    }
+    session_log::record("tutor mode", &format!("{} by {by}", mode.word()));
+    if let Err(error) = tutor_setting::save(|| shared.tutor_mode.get()) {
+        tracing::warn!(%error, "the tutor mode could not be saved");
+    }
+    true
+}
+
 impl Conductor {
+    /// Carries out a `tutor_mode` call and says what came of it, for the model.
+    fn answer_tutor_mode(&self, arguments: &str) -> String {
+        if self.instructed_tutor_mode.is_none() {
+            return "Not done: lessons are not available in this session.".to_owned();
+        }
+        match tutor_mode::requested_mode(arguments) {
+            None => "Not done: `mode` must be \"off\", \"offer\" or \"always\".".to_owned(),
+            Some(mode) => {
+                switch_tutor_mode(&self.shared, mode, "the model");
+                format!("Done. {}", mode.note())
+            }
+        }
+    }
+
     /// Carries out a `reply_mode` call and says what came of it, for the model.
-    pub(crate) fn answer_reply_mode(&self, arguments: &str) -> String {
+    fn answer_reply_mode(&self, arguments: &str) -> String {
         match reply_mode::requested_mode(arguments) {
             None => "Not done: `mode` must be \"voice\" or \"text\".".to_owned(),
             Some(ReplyMode::Voice) if self.options.no_audio => {
@@ -795,41 +1091,123 @@ fn grid_note(name: &str, grid: &osd_command::grid::Grid) -> String {
 /// The longest a web page opened by `open URL` is given to settle before the line ends.
 const OPEN_ADDRESS_WAIT: Duration = Duration::from_millis(5000);
 
-/// The macOS platform hooks.
-struct MacHooks;
-
-impl crate::live_shared::SessionHooks for MacHooks {
-    fn is_shutting_down() -> &'static AtomicBool {
-        &IS_SHUTTING_DOWN
+/// Asks the worker at regular intervals to check whether the screen changed. One check at
+/// most waits in the queue, so a busy worker is never flooded.
+fn spawn_screen_watch(
+    seconds: f64,
+    shared: Arc<Shared>,
+    is_ready: Arc<AtomicBool>,
+    work: mpsc::Sender<Work>,
+) {
+    if seconds <= 0.0 {
+        return;
     }
-    fn exit_on_failure(reason: &str) -> ! {
-        crate::live::exit_on_failure(reason)
-    }
-    fn refuse_protected_app() -> Result<(), String> {
-        crate::live::refuse_protected_app()
-    }
-    fn protected_frontmost_app() -> Option<String> {
-        crate::live::protected_frontmost_app()
-    }
-    fn frontmost_app_name() -> Option<String> {
-        osd_inspect::macos::frontmost_app().map(|app| app.name)
-    }
-    fn exit_if_display_changed<S: osd_input::EventSink>(
-        geometry: &PictureGeometry,
-        executor: &Arc<Mutex<osd_input::Executor<S>>>,
-    ) {
-        let bounds = CGDisplay::main().bounds();
-        let expected = geometry;
-        let is_same = (bounds.origin.x - expected.display_origin.x).abs() < 0.5
-            && (bounds.origin.y - expected.display_origin.y).abs() < 0.5
-            && (bounds.size.width - expected.width * expected.points_per_pixel).abs() < 1.0
-            && (bounds.size.height - expected.height * expected.points_per_pixel).abs() < 2.0;
-        if !is_same {
-            release(executor);
-            session_log::record("error", "the main display changed");
-            tracing::error!("the main display changed; start a new session");
-            exit_on_failure("the main display changed, and positions on it would no longer be right");
+    let interval = Duration::from_secs_f64(seconds.clamp(1.0, 600.0));
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(interval);
+            if !is_ready.load(Ordering::SeqCst) || shared.is_watch_queued.swap(true, Ordering::SeqCst) {
+                continue;
+            }
+            if work.send(Work::Watch).is_err() {
+                return;
+            }
         }
+    });
+}
+
+/// Runs the connection on its own thread. When a session ends by itself (the service's
+/// time limit, a dropped network) a new one is started on the same channels; the process
+/// exits when the app closes its side or the connection keeps failing.
+fn spawn_network(
+    config: RealtimeConfig,
+    reply_mode: SharedReplyMode,
+    mut inputs: UnboundedReceiver<EngineInput>,
+    should_renew: bool,
+    executor: SharedExecutor,
+    cancel: Arc<AtomicBool>,
+    signals: mpsc::Sender<Signal>,
+) {
+    std::thread::spawn(move || {
+        // `failure` is `None` for a session the app ended itself.
+        let stop = |failure: Option<&str>| -> ! {
+            // With no session behind them, running and queued commands must stop at once.
+            IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+            cancel.store(true, Ordering::SeqCst);
+            release(&executor);
+            match failure {
+                Some(reason) => exit_on_failure(reason),
+                None => exit_process(0),
+            }
+        };
+        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let reason = batch::without_key(&error.to_string());
+                session_log::record("error", &format!("session failed: {reason}"));
+                tracing::error!(reason, "session failed");
+                stop(Some(&reason));
+            }
+        };
+        let mut has_worked = false;
+        let mut failures = 0_u32;
+        loop {
+            let started = Instant::now();
+            // Events go straight into the conductor's queue, so everything a session sent is
+            // ahead of the notice that it ended.
+            let event_signals = signals.clone();
+            let mut on_event = move |event| event_signals.send(Signal::Engine(event)).is_ok();
+            let result = runtime.block_on(osd_engine::realtime::run_session(
+                config.clone(),
+                reply_mode.clone(),
+                &mut inputs,
+                &mut on_event,
+            ));
+            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit));
+            let reason = match result {
+                Ok(SessionEnd::InputsClosed) => {
+                    session_log::record("end", "the app closed the session");
+                    tracing::info!("session ended");
+                    stop(None);
+                }
+                Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
+                Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
+                // A service message can quote part of a refused key.
+                Err(error) => batch::without_key(&error.to_string()),
+            };
+            if is_planned || started.elapsed() >= HEALTHY_CONNECTION {
+                has_worked = true;
+                failures = 0;
+            } else {
+                failures += 1;
+            }
+            // A session that never worked is a setup problem (a bad key, no network): retrying
+            // would only delay the message.
+            let delay = match (should_renew, is_planned, has_worked) {
+                (false, _, _) | (true, false, false) => None,
+                (true, true, _) => Some(Duration::ZERO),
+                (true, false, true) => batch::reconnect_delay(failures),
+            };
+            let Some(delay) = delay else {
+                session_log::record("error", &format!("session failed: {reason}"));
+                tracing::error!(reason, "session failed");
+                stop(Some(&reason));
+            };
+            session_log::record("reconnect", &reason);
+            tracing::warn!(reason, "renewing the session");
+            // The conductor only stops when the process exits.
+            let _ = signals.send(Signal::Reconnecting);
+            std::thread::sleep(delay);
+            // What was queued for the old session means nothing to the new one.
+            while inputs.try_recv().is_ok() {}
+        }
+    });
+}
+
+/// Lifts every held key and button.
+fn release(executor: &SharedExecutor) {
+    if let Err(error) = lock(executor).release_all() {
+        tracing::error!(%error, "could not release held input");
     }
 }
 
@@ -891,10 +1269,494 @@ fn piece_word(piece: osd_chess::Piece) -> &'static str {
 }
 
 /// How the conductor's part of a session ended.
+#[derive(Debug, Clone, PartialEq)]
+enum Ending {
+    /// Something the session cannot go on without failed: end with this reason.
+    Failed(String),
+    /// End the process with this status and nothing more to say: done (0) or, with
+    /// `--exit-when-idle`, a service error with nothing left running (1).
+    Exit(i32),
+    /// Every sender of signals is gone; nothing more will happen.
+    Closed,
+}
+
+impl Ending {
+    /// What the process does once its session ended this way.
+    fn end_process(self) {
+        match self {
+            Self::Failed(reason) => exit_on_failure(&reason),
+            Self::Exit(status) => exit_process(status),
+            // The app returns on its own; added servers must not outlive it.
+            Self::Closed => osd_mcp::kill_all(),
+        }
+    }
+}
+
+/// Reacts to the model's events.
+struct Conductor {
+    shared: Arc<Shared>,
+    work: mpsc::Sender<Work>,
+    playback: Option<osd_audio::Playback>,
+    /// Lifts every held key and button.
+    let_go: Box<dyn Fn() + Send>,
+    /// Set as the session ends, so nothing new starts: the process-wide flag in a session.
+    is_shutting_down: &'static AtomicBool,
+    options: StartOptions,
+    is_ready: Arc<AtomicBool>,
+    /// The turn in which each open batch began.
+    call_turns: HashMap<String, u64>,
+    /// Decides whether a sound from the microphone stops the assistant.
+    gate: gate::Gate,
+    /// For timers that report back to this conductor.
+    signals: mpsc::Sender<Signal>,
+    /// What was said lately, to hand to a renewed session.
+    transcript: batch::Transcript,
+    /// True once the first session has been ready.
+    has_started: bool,
+    /// True while the model is producing a reply.
+    is_reply_active: bool,
+    /// True from an interruption until the interrupted reply has ended. Batches that begin
+    /// in between belong to that reply and must not run.
+    is_reply_interrupted: bool,
+    /// Shows a written reply on the screen for a while; `None` where there is no overlay.
+    captions: Option<mpsc::Sender<String>>,
+    /// Where the cost of the API use is added up.
+    meter: Arc<osd_engine::cost::Meter>,
+    /// The teaching board, put away by a stop.
+    board: Option<osd_board::BoardHandle>,
+    /// The tutor mode the session's instructions were written for; `None` when lessons are
+    /// not offered.
+    instructed_tutor_mode: Option<TutorMode>,
+}
+
 impl Conductor {
+    fn run(mut self, signals: mpsc::Receiver<Signal>) -> Ending {
+        let mut spoken = String::new();
+        let mut had_call = false;
+        // True once the reply sent any sound; a reply with words and no sound was written.
+        let mut had_audio = false;
+        for signal in signals {
+            let event = match signal {
+                Signal::Engine(event) => event,
+                Signal::Reconnecting => {
+                    // Nothing may be sent or carried out until the new session is ready.
+                    self.is_ready.store(false, Ordering::SeqCst);
+                    self.interrupt();
+                    self.set_reply_active(false);
+                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
+                    self.is_reply_interrupted = false;
+                    self.call_turns.clear();
+                    spoken.clear();
+                    had_call = false;
+                    // A reply cut off while speaking says nothing about the next one.
+                    had_audio = false;
+                    self.send_work(Work::Reset);
+                    continue;
+                }
+                Signal::Asleep => {
+                    // Asleep, nothing goes on: what was being said or done stops, as when
+                    // the person interrupts, and so does the task, so no round wakes the
+                    // model. No picture follows, because pictures are not taken while asleep.
+                    self.shared.task().go_to_sleep(self.shared.now());
+                    self.interrupt();
+                    self.set_reply_active(false);
+                    // The sound in progress was cut off and cleared, so its end never comes.
+                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
+                    continue;
+                }
+                Signal::WordsOverdue(item_id) => {
+                    let step = self.gate.on_timeout(&item_id);
+                    self.follow(step);
+                    continue;
+                }
+                Signal::Failed(reason) => {
+                    // As for the other failures: nothing may keep running or stay held down.
+                    self.stop_and_let_go();
+                    session_log::record("error", &reason);
+                    tracing::error!(reason, "the session cannot go on");
+                    return Ending::Failed(reason);
+                }
+                Signal::StopKey => {
+                    session_log::record("stop", "asked for by the keyboard or the menu bar");
+                    tracing::info!("stopped by the person");
+                    // Stopping everything stops the task too, so nothing nudges it on.
+                    self.shared.task().stop_by_person(self.shared.now());
+                    self.interrupt();
+                    if let Some(board) = &self.board {
+                        board.hide();
+                    }
+                    continue;
+                }
+                Signal::TakenOver { at } => {
+                    if self.shared.is_menu_click(at) {
+                        session_log::record("task", "a click on the menu bar is not taking over");
+                        continue;
+                    }
+                    if self.shared.task().take_over(self.shared.now()) {
+                        session_log::record("task", "paused: the person took over the keyboard or mouse");
+                        // What the assistant was doing stops with it, clicks and keys included,
+                        // and the person hears why it went quiet.
+                        self.interrupt();
+                        self.follow_nudge(Nudge::Tell(TAKEN_OVER.to_owned()));
+                    }
+                    continue;
+                }
+                Signal::TaskToggle(shown) => {
+                    let word = match shown {
+                        crate::status_item::TaskShown::Paused => task_words::TaskWord::Continue,
+                        crate::status_item::TaskShown::Running => task_words::TaskWord::Pause,
+                        crate::status_item::TaskShown::None => continue,
+                    };
+                    session_log::record("task", &format!("{word:?} from the menu"));
+                    self.on_task_word(word, None);
+                    continue;
+                }
+                Signal::TaskStop => {
+                    if self.shared.task().is_open() {
+                        session_log::record("task", "stopped from the menu");
+                        self.on_task_word(task_words::TaskWord::Stop, None);
+                    }
+                    continue;
+                }
+                Signal::TaskCheck => {
+                    // Nothing to do for a task that ended or waits for the person.
+                    if !self.shared.task().is_running() {
+                        continue;
+                    }
+                    // The person's words and the model's own work come first: look again later.
+                    if self.is_busy() || self.is_person_heard() || !self.is_ready.load(Ordering::SeqCst) {
+                        arm_task_check(&self.signals, TASK_RETRY);
+                        continue;
+                    }
+                    let nudge = self.shared.task().check(self.shared.now());
+                    self.follow_nudge(nudge);
+                    continue;
+                }
+            };
+            match event {
+                EngineEvent::Ready => {
+                    self.is_ready.store(true, Ordering::SeqCst);
+                    tracing::info!("ready");
+                    session_log::record("ready", "");
+                    // The person chose written replies: each connection is told. Without sound
+                    // (evaluations) the model is not, so their prompts stay as they were.
+                    let mode = self.shared.reply_mode.get();
+                    if mode == ReplyMode::Text && !self.options.no_audio {
+                        self.shared.send(EngineInput::Context(mode.note().to_owned()));
+                    }
+                    // Every connection reads the instructions written at start; a mode changed
+                    // since is told again, as the menu or the model told the one before.
+                    let tutor = self.shared.tutor_mode.get();
+                    if self.instructed_tutor_mode.is_some_and(|instructed| instructed != tutor) {
+                        self.shared.send(EngineInput::Context(tutor_mode::changed_note(tutor)));
+                    }
+                    if std::mem::replace(&mut self.has_started, true) {
+                        // A renewed session: give it the recent conversation and the open task's
+                        // card, then the screen.
+                        let card = self.shared.task().card_for_renewal(self.shared.now());
+                        if let Some(context) = batch::renewal_context(self.transcript.as_context(), card) {
+                            session_log::record("renewal", "handed the conversation and the task");
+                            self.shared.send(EngineInput::Context(context));
+                        }
+                        // A running task lost the reply it was waiting for: look at it again.
+                        if self.shared.task().is_running() {
+                            arm_task_check(&self.signals, TASK_RETRY);
+                        }
+                        self.send_work(Work::Picture);
+                        continue;
+                    }
+                    self.send_work(Work::Picture);
+                    if let Some(text) = self.options.say.clone() {
+                        session_log::record("typed", &text);
+                        self.transcript.push("User", &text);
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                        self.send_work(Work::Say(text));
+                    }
+                }
+                EngineEvent::SpeechStarted => {
+                    self.shared.is_person_speaking.store(true, Ordering::SeqCst);
+                    let step = self.gate.on_speech_started(self.is_busy());
+                    self.follow(step);
+                }
+                EngineEvent::SpeechStopped { item_id } => {
+                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
+                    let step = self.gate.on_speech_stopped(&item_id);
+                    self.follow(step);
+                }
+                // Audio still arriving from a reply the person interrupted is not played.
+                EngineEvent::Audio(_) if self.is_reply_interrupted => had_audio = true,
+                EngineEvent::Audio(samples) => {
+                    had_audio = true;
+                    if let Some(playback) = &self.playback {
+                        playback.push(&samples);
+                    }
+                }
+                EngineEvent::AssistantText(text) => spoken.push_str(&text),
+                EngineEvent::UserText { item_id, text } => {
+                    session_log::record("you", text.trim());
+                    let step = self.gate.on_transcript(&item_id, &text);
+                    // Noise that was heard as a word is not part of the conversation.
+                    let is_noise =
+                        matches!(step, gate::Step::Resume { discard: Some(_), .. } | gate::Step::Discard(_));
+                    if !is_noise {
+                        self.transcript.push("User", &text);
+                        print_line("You", text.trim());
+                    }
+                    // "Stop", "pause" or "continue" about an open task acts at once, without
+                    // waiting for the model to understand it.
+                    // Not while the model waits for the answer to its own question: then a word
+                    // like "Cancel" or "Continue" is that answer.
+                    // Nor while the person is still speaking: their words are not over, and
+                    // acting now would talk over them.
+                    let is_answer = self.shared.task().is_awaiting_answer();
+                    if is_answer && !is_noise {
+                        self.shared.task().answer_heard();
+                    }
+                    let task_word = if is_noise || is_answer || self.gate.is_sound_coming_in() {
+                        None
+                    } else {
+                        task_words::task_word(&text)
+                    };
+                    let is_done = match task_word {
+                        Some(word) if self.shared.task().is_open() => {
+                            session_log::record("task", &format!("the person said {word:?}"));
+                            self.on_task_word(word, Some(&item_id))
+                        }
+                        _ => false,
+                    };
+                    // A word that changed nothing is handled like any other words.
+                    if !is_done {
+                        self.follow(step);
+                    }
+                }
+                EngineEvent::CommandLine { call_id, line } => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.send_work(Work::Line { call_id, line, turn });
+                }
+                EngineEvent::CallFinished { call_id, is_complete } => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    // A batch from before the person spoke does not carry the task on.
+                    if expects_reply_for_call(turn, self.shared.turn()) {
+                        self.shared.task().record_act(self.shared.now());
+                    }
+                    self.call_turns.remove(&call_id);
+                    // Only the current turn's batch expects a reply; stale ones return `should_reply: false`.
+                    if expects_reply_for_call(turn, self.shared.turn()) {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.send_work(Work::Finish { call_id, turn, is_complete });
+                }
+                EngineEvent::TaskCall { call_id, name, arguments } => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    // As for a batch: only the current turn's call counts and asks for a reply.
+                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
+                    let report = if should_reply {
+                        self.shared.task().answer(&name, arguments.as_deref(), self.shared.now())
+                    } else {
+                        format!("Not done: {}.", batch::INTERRUPTED)
+                    };
+                    session_log::record(
+                        "task",
+                        &format!("{name}: {}", report.lines().next().unwrap_or_default()),
+                    );
+                    if should_reply {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
+                }
+                EngineEvent::ResponseStarted { is_cancelled } => {
+                    self.set_reply_active(true);
+                    // A reply cancelled as it starts is not the one being waited for.
+                    if !is_cancelled {
+                        self.shared.is_reply_expected.store(false, Ordering::SeqCst);
+                    }
+                    // A reply requested before the interruption is cancelled as it starts;
+                    // anything it still sends belongs to the turn before.
+                    self.is_reply_interrupted |= is_cancelled;
+                }
+                EngineEvent::ToolCall { call_id, name, arguments } if name == tutor_mode::TOOL_NAME => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
+                    let report = if should_reply {
+                        self.answer_tutor_mode(&arguments)
+                    } else {
+                        format!("Not done: {}.", batch::INTERRUPTED)
+                    };
+                    if should_reply {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
+                }
+                EngineEvent::ToolCall { call_id, name, arguments } if name == reply_mode::TOOL_NAME => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
+                    let report = if should_reply {
+                        self.answer_reply_mode(&arguments)
+                    } else {
+                        format!("Not done: {}.", batch::INTERRUPTED)
+                    };
+                    if should_reply {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
+                }
+                EngineEvent::ToolCall { call_id, name, arguments }
+                    if name == osd_board::TOOL_NAME || name == osd_board::lesson::EXPLAIN_TOOL =>
+                {
+                    had_call = true;
+                    // Drawing is not acting on the computer: it does not count toward a task's limits.
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    if expects_reply_for_call(turn, self.shared.turn()) {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.send_work(Work::Tool { call_id, name, arguments, turn });
+                }
+                EngineEvent::ToolCall { call_id, name, arguments } => {
+                    had_call = true;
+                    // A call that ends while an interrupted reply winds down is the turn before's.
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    if expects_reply_for_call(turn, self.shared.turn()) {
+                        // An added tool acts for the task as `act` does: it counts toward its limits.
+                        self.shared.task().record_act(self.shared.now());
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.send_work(Work::Tool { call_id, name, arguments, turn });
+                }
+                EngineEvent::CallAborted { call_id } => {
+                    self.call_turns.remove(&call_id);
+                    self.send_work(Work::Abort { call_id });
+                }
+                EngineEvent::ResponseDone { status, is_followup_requested } => {
+                    self.set_reply_active(false);
+                    self.is_reply_interrupted = false;
+                    let did_speak = !spoken.trim().is_empty();
+                    let is_question = is_question(&spoken);
+                    let was_written = !std::mem::take(&mut had_audio);
+                    if did_speak {
+                        session_log::record("assistant", spoken.trim());
+                        self.transcript.push("Assistant", &spoken);
+                        print_line("OpenSkyDrive", spoken.trim());
+                        // A written reply is shown on the screen, unless it was stopped.
+                        if was_written
+                            && status != "cancelled"
+                            && let Some(captions) = &self.captions
+                        {
+                            let _ = captions.send(spoken.trim().to_owned());
+                        }
+                    }
+                    if status != "completed" {
+                        session_log::record("reply", &format!("ended as {status}"));
+                    }
+                    spoken.clear();
+                    tracing::debug!(status, "reply ended");
+                    // A reply without commands means the model is done and waiting for the person.
+                    let is_idle = !had_call && !is_followup_requested && status == "completed";
+                    // Unless a task is still running: a silent stall is reminded to carry on,
+                    // while words to the person wait for their answer.
+                    if is_idle && !self.is_person_heard() {
+                        // A model that went quiet in a chess game, not to ask the person
+                        // something, is told to carry on.
+                        if !(did_speak && is_question)
+                            && let Some(text) = self.shared.chess_nudge()
+                        {
+                            had_call = false;
+                            self.follow_nudge(Nudge::Continue(text));
+                            continue;
+                        }
+                        let now = self.shared.now();
+                        let nudge = if did_speak {
+                            self.shared.task().after_spoken_reply(now, is_question)
+                        } else {
+                            self.shared.task().after_idle_reply(now)
+                        };
+                        if nudge != Nudge::Nothing {
+                            had_call = false;
+                            self.follow_nudge(nudge);
+                            continue;
+                        }
+                    } else if !had_call && !is_followup_requested && self.shared.task().is_running() {
+                        // A reply that failed, or ended while the person was heard, leaves a
+                        // running task with nothing to move it on: look at it again soon.
+                        arm_task_check(&self.signals, TASK_RETRY);
+                    }
+                    if self.options.exit_when_idle && is_idle {
+                        self.wait_for_playback();
+                        self.stop_and_let_go();
+                        return Ending::Exit(0);
+                    }
+                    had_call = false;
+                }
+                EngineEvent::Error(message) if !self.is_ready.load(Ordering::SeqCst) => {
+                    self.stop_and_let_go();
+                    let message = batch::without_key(&message);
+                    session_log::record("error", &format!("the service rejected the session: {message}"));
+                    tracing::error!(message, "the service rejected the session");
+                    return Ending::Failed(format!("the service rejected the session: {message}"));
+                }
+                EngineEvent::Usage(usage) => {
+                    self.meter.add(&self.options.model, &osd_engine::cost::Usage::Reply(usage));
+                }
+                EngineEvent::TranscriptionUsage(usage) => {
+                    let model = osd_engine::cost::TRANSCRIPTION_MODEL;
+                    self.meter.add(model, &osd_engine::cost::Usage::Transcription(usage));
+                }
+                EngineEvent::Error(message) => {
+                    // The error may be a refused reply, which then never starts.
+                    self.shared.is_reply_expected.store(false, Ordering::SeqCst);
+                    log_service_error(&message);
+                    // A refused reply leaves a running task with nothing to move it on.
+                    if !self.is_reply_active && self.shared.task().is_running() {
+                        arm_task_check(&self.signals, TASK_RETRY);
+                    }
+                    // With nothing running, no reply will end and trigger the exit below.
+                    if self.options.exit_when_idle && !self.is_reply_active {
+                        self.stop_and_let_go();
+                        return Ending::Exit(1);
+                    }
+                }
+            }
+        }
+        Ending::Closed
+    }
+
+    /// Marks shutdown, cancels any running command and lifts every held key and button.
+    fn stop_and_let_go(&self) {
+        self.is_shutting_down.store(true, Ordering::SeqCst);
+        self.shared.cancel.store(true, Ordering::SeqCst);
+        (self.let_go)();
+    }
+
     /// True while the person is speaking or the assistant waits to learn what they said:
     /// their words come before any reminder of the task.
-    pub(crate) fn is_person_heard(&self) -> bool {
+    fn is_person_heard(&self) -> bool {
         self.shared.is_person_speaking.load(Ordering::SeqCst)
             || self.shared.is_held.load(Ordering::SeqCst)
             || self.shared.is_asleep.load(Ordering::SeqCst)
@@ -903,7 +1765,7 @@ impl Conductor {
     /// Stops, pauses or resumes the open task at the person's word or from the menu, then
     /// lets the model say so in a few words.
     /// `item_id` is the person's words, when they were spoken. Returns whether it did anything.
-    pub(crate) fn on_task_word(&mut self, word: task_words::TaskWord, item_id: Option<&str>) -> bool {
+    fn on_task_word(&mut self, word: task_words::TaskWord, item_id: Option<&str>) -> bool {
         let now = self.shared.now();
         match word {
             task_words::TaskWord::Stop => {
@@ -953,7 +1815,7 @@ impl Conductor {
     }
 
     /// Carries out what the task desk decided after an idle reply or a round's time.
-    pub(crate) fn follow_nudge(&mut self, nudge: Nudge) {
+    fn follow_nudge(&mut self, nudge: Nudge) {
         // Asleep, the model is asked nothing; a reply expected that never comes would leave
         // the assistant looking busy when it wakes.
         if self.shared.is_asleep.load(Ordering::SeqCst) && !matches!(nudge, Nudge::WaitUntil(_)) {
@@ -981,9 +1843,114 @@ impl Conductor {
         }
     }
 
+    /// Records whether the model is producing a reply, here and for the cursor.
+    fn set_reply_active(&mut self, is_active: bool) {
+        self.is_reply_active = is_active;
+        self.shared.is_replying.store(is_active, Ordering::SeqCst);
+    }
+
+    /// The turn a batch belongs to: the turn in which its first line arrived. A batch that
+    /// begins while an interrupted reply is still winding down belongs to the turn before.
+    fn turn_of(&mut self, call_id: &str) -> u64 {
+        let current = self.shared.turn();
+        let turn = if self.is_reply_interrupted { current.wrapping_sub(1) } else { current };
+        *self.call_turns.entry(call_id.to_owned()).or_insert(turn)
+    }
+
+    /// True while the assistant is talking or acting, or is about to.
+    fn is_busy(&self) -> bool {
+        self.is_reply_active
+            || !self.call_turns.is_empty()
+            || self.shared.is_executing.load(Ordering::SeqCst)
+            || self.shared.is_reply_expected.load(Ordering::SeqCst)
+            || self.playback.as_ref().is_some_and(osd_audio::Playback::is_active)
+    }
+
     /// Carries out what the gate decided about a sound from the microphone.
+    fn follow(&mut self, step: gate::Step) {
+        match step {
+            gate::Step::Nothing => {}
+            gate::Step::Look => self.send_work(Work::Picture),
+            gate::Step::Pause => {
+                session_log::record("pause", "a sound was heard; waiting to learn if it is speech");
+                self.set_held(true);
+            }
+            gate::Step::Wait(item_id) => {
+                let signals = self.signals.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(WORDS_TIMEOUT);
+                    // The conductor only stops when the process exits.
+                    let _ = signals.send(Signal::WordsOverdue(item_id));
+                });
+            }
+            // The person spoke while the assistant was idle, perhaps between the rounds of a
+            // task: it waits for the answer to them. If that answer is silence, the sound was
+            // not for the assistant and the task goes on.
+            gate::Step::Reply => {
+                self.shared.task().pause_for_sound(self.shared.now());
+                self.ask_for_reply();
+            }
+            gate::Step::Interrupt { should_reply } => {
+                self.shared.task().pause_for_person(self.shared.now());
+                self.interrupt();
+                if should_reply {
+                    self.ask_for_reply();
+                }
+            }
+            gate::Step::Discard(item_id) => self.shared.send(EngineInput::Discard(item_id)),
+            gate::Step::Resume { discard, should_reply } => {
+                session_log::record("resume", "it was not a request; carrying on");
+                if let Some(item_id) = discard {
+                    self.shared.send(EngineInput::Discard(item_id));
+                }
+                self.set_held(false);
+                if should_reply {
+                    // Asked for once the assistant has finished what it was saying.
+                    self.shared.send(EngineInput::Reply);
+                }
+            }
+        }
+    }
+
+    /// Asks the model to answer the person. The request goes through the worker so that it
+    /// follows the picture taken when they spoke; the model must see the screen as it is.
+    fn ask_for_reply(&self) {
+        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+        self.send_work(Work::Reply);
+    }
+
+    /// Pauses or resumes the assistant's voice and its next commands, losing neither.
+    fn set_held(&self, is_held: bool) {
+        self.shared.is_held.store(is_held, Ordering::SeqCst);
+        if let Some(playback) = &self.playback {
+            playback.set_paused(is_held);
+        }
+    }
+
+    /// The person started speaking: stop talking, stop acting, let go of everything.
+    fn interrupt(&mut self) {
+        self.gate.reset();
+        self.shared.is_held.store(false, Ordering::SeqCst);
+        self.shared.is_reply_expected.store(false, Ordering::SeqCst);
+        // Only a reply that is running can be interrupted. When the model is idle, the reply
+        // that follows this speech belongs to the new turn and must run.
+        self.is_reply_interrupted = self.is_reply_active;
+        session_log::record("interrupt", if self.is_reply_active { "during a reply" } else { "while idle" });
+        self.shared.turn.fetch_add(1, Ordering::SeqCst);
+        self.shared.cancel.store(true, Ordering::SeqCst);
+        if let Some(playback) = &self.playback {
+            playback.clear();
+        }
+        // Drops a reply that is owed or on its way, so the model does not talk over the person.
+        self.shared.send(EngineInput::Cancel);
+        // The cancel flag makes a running command return at once, which frees the lock.
+        (self.let_go)();
+        // The model should see the screen as it is when the person speaks.
+        self.send_work(Work::Picture);
+    }
+
     /// Waits for the spoken answer to finish playing, then lingers.
-    pub(crate) fn wait_for_playback(&self) {
+    fn wait_for_playback(&self) {
         // Nothing after this point can end a pause, so the rest of the answer is played now.
         self.set_held(false);
         let deadline = Instant::now() + MAX_PLAYBACK_WAIT;
@@ -994,10 +1961,14 @@ impl Conductor {
         std::thread::sleep(Duration::from_secs_f64(self.options.linger.min(600.0)));
     }
 
+    fn send_work(&self, work: Work) {
+        // The worker only stops when the process exits.
+        let _ = self.work.send(work);
+    }
 }
 
 /// Sends [`Signal::TaskCheck`] to the conductor after `wait`.
-pub(crate) fn arm_task_check(signals: &mpsc::Sender<Signal>, wait: Duration) {
+fn arm_task_check(signals: &mpsc::Sender<Signal>, wait: Duration) {
     let signals = signals.clone();
     std::thread::spawn(move || {
         std::thread::sleep(wait);
@@ -1008,10 +1979,82 @@ pub(crate) fn arm_task_check(signals: &mpsc::Sender<Signal>, wait: Duration) {
 
 /// True when the end of what the model said asks something: a question mark, in any of its
 /// common forms, in about the last sentence or two.
-pub(crate) fn is_question(spoken: &str) -> bool {
+fn is_question(spoken: &str) -> bool {
     let characters: Vec<char> = spoken.trim_end().chars().collect();
     let tail = &characters[characters.len().saturating_sub(QUESTION_TAIL)..];
     tail.iter().any(|character| matches!(character, '?' | '？' | '؟'))
+}
+
+fn print_line(speaker: &str, text: &str) {
+    // Text from the service goes to a terminal; control characters could drive it.
+    let text: String = text.chars().filter(|character| !character.is_control()).collect();
+    // A closed stdout only loses the transcript.
+    let _ = writeln!(std::io::stdout().lock(), "{speaker}: {text}");
+}
+
+/// What `find` needs to ask a vision model where things are.
+struct Locator {
+    api_key: osd_engine::realtime::ApiKey,
+    model: String,
+    /// Where the cost of each lookup is added up.
+    meter: Arc<osd_engine::cost::Meter>,
+    /// Kept for the whole session, so only the first lookup opens a connection.
+    client: LocateClient,
+    /// Set once the service has refused the model or the key, so it is not asked again.
+    is_broken: AtomicBool,
+    /// Requests refused in a row for a reason that may lie in the request itself.
+    refusals: AtomicU32,
+}
+
+/// Refused lookups in a row after which lookups are turned off for the session.
+const MAX_REFUSALS: u32 = 3;
+
+/// Executes commands and takes pictures, one thing at a time.
+struct Worker {
+    locator: Option<Locator>,
+    geometry: PictureGeometry,
+    executor: SharedExecutor,
+    overlay: OverlayHandle,
+    shared: Arc<Shared>,
+    picture_width: u32,
+    /// The controls the last `read` numbered, for `press #N`, `fill #N` and `pick #N`, and
+    /// the process id of the app they belong to.
+    refs: std::cell::RefCell<(runner::ReadFrom, Vec<osd_inspect::read::Ref>)>,
+    /// True from a `read` until its call's result has gone to the model: its numbers are
+    /// not usable before, by any call.
+    are_refs_pending: std::cell::Cell<bool>,
+    /// How many readings have been taken: the last one's number is that of the stored refs.
+    readings_taken: std::cell::Cell<u64>,
+    /// The grids the model has named this session, so `board:e4` needs no lookup.
+    grids: std::cell::RefCell<osd_command::grid::Grids>,
+    /// The MCP servers the person added, if any.
+    toolbox: Option<std::cell::RefCell<crate::toolbox::Toolbox>>,
+    /// The chess tool, unless `--no-chess-engine`; it starts Stockfish at its first use.
+    chess: Option<std::cell::RefCell<osd_chess::ChessTool>>,
+    /// The last chess move whose reply was not seen in time, to look for it at the next call.
+    chess_watch: std::cell::RefCell<Option<ChessWatch>>,
+    /// The teaching board, unless there was no screen or page for it.
+    board: Option<osd_board::BoardHandle>,
+    /// The lesson planner behind `explain`, unless lessons are off.
+    planner: Option<tutor::Planner>,
+    /// The lesson on the board, whose steps `board` `next` draws.
+    lesson: std::cell::RefCell<Option<osd_board::lesson::LessonRun>>,
+    /// The video `explain` paused, until it is resumed.
+    paused_video: std::cell::RefCell<Option<tutor::PausedVideo>>,
+    /// The frame `explain` captured and its text, until the board closes: `board` `frame`
+    /// shows it.
+    paused_frame: std::cell::RefCell<Option<tutor::PausedFrame>>,
+    /// The rest of the lesson on the board, while the planner still writes it.
+    lesson_rest: std::cell::RefCell<Option<tutor::PendingRest>>,
+    /// The lessons set aside under closer looks, the top one first.
+    drill: std::cell::RefCell<osd_board::drill::DrillStack<tutor::Parked>>,
+    /// The notes of the closer looks already left from the current board, for `save`.
+    closer_looks: std::cell::RefCell<Vec<osd_board::notes::NotesBoard>>,
+    /// When the model last pressed a plain `k` (YouTube's play/pause key) itself, and in which
+    /// turn, so `explain` does not press it a second time.
+    last_k_press: std::cell::Cell<Option<tutor::KeyPress>>,
+    /// True while `explain` or a resume sends its own `k`, which is not the model's.
+    is_pressing_own_k: std::cell::Cell<bool>,
 }
 
 /// How watching the board for the opponent's reply ended.
@@ -1030,41 +2073,514 @@ enum WatchEnd {
 }
 
 /// A chess move played whose reply is still to be seen: the board before it, and where.
-pub(crate) struct ChessWatch {
+struct ChessWatch {
     play: osd_chess::Play,
     board: osd_chess::board_finder::BoardBox,
     before: osd_chess::board_watch::BoardView,
 }
 
-/// The macOS ScreenCaptureKit capturer as the shared worker's capturer.
-impl Capture for ScreenCapturer {
-    fn new(max_width: u32, is_hidden: HiddenApp) -> Result<Self, CaptureError> {
-        ScreenCapturer::new(max_width, is_hidden)
+impl Worker {
+    fn run(self, queue: mpsc::Receiver<Work>) {
+        let mut capturer: Option<ScreenCapturer> = None;
+        let mut detector = ChangeDetector::default();
+        let mut pace = batch::WatchPace::default();
+        let mut calls: HashMap<String, CallLog> = HashMap::new();
+        for work in queue {
+            match work {
+                // Asleep, the screen stays on this Mac like the microphone.
+                Work::Picture | Work::Watch if self.shared.is_asleep.load(Ordering::SeqCst) => {
+                    self.shared.is_watch_queued.store(false, Ordering::SeqCst);
+                }
+                Work::Picture => {
+                    if let Some(frame) = self.capture(&mut capturer) {
+                        detector.remember(&frame);
+                        // The model's picture is what a `wait until changed` compares with.
+                        for log in calls.values_mut() {
+                            log.set_before(detector.last());
+                        }
+                        self.shared.send(EngineInput::Picture(frame.jpeg));
+                    }
+                }
+                Work::Watch => {
+                    self.shared.is_watch_queued.store(false, Ordering::SeqCst);
+                    // While a batch is open its own result brings the next picture.
+                    if !calls.is_empty() || !pace.may_send() {
+                        continue;
+                    }
+                    let changed = self.capture(&mut capturer).filter(|frame| detector.is_new(frame));
+                    pace.record(changed.is_some());
+                    if let Some(frame) = changed {
+                        detector.remember(&frame);
+                        session_log::record("picture", "the screen changed");
+                        self.shared.send(EngineInput::Picture(frame.jpeg));
+                    }
+                }
+                Work::Say(text) => self.shared.send(EngineInput::Text(text)),
+                Work::Reply => self.shared.send(EngineInput::Reply),
+                Work::Tool { call_id, name, arguments, turn }
+                    if name == osd_chess::TOOL_NAME && self.chess.is_some() =>
+                {
+                    self.chess_move(call_id, &arguments, turn, &mut capturer, &mut detector);
+                }
+                Work::Tool { call_id, name, arguments, turn }
+                    if name == osd_board::TOOL_NAME || name == osd_board::lesson::EXPLAIN_TOOL =>
+                {
+                    let report = if name == osd_board::TOOL_NAME {
+                        self.use_board(&arguments, turn, &mut capturer)
+                    } else {
+                        self.explain(&arguments, turn, &mut capturer)
+                    };
+                    let should_reply = !self.is_stale(turn);
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
+                }
+                Work::Tool { call_id, name, arguments, turn } => {
+                    let report = self.use_tool(&name, &arguments, turn);
+                    // Like a batch, a call from before the person spoke gets no reply of its own.
+                    let should_reply = !self.is_stale(turn);
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
+                }
+                // A reminder that waited in the queue may be for a task the person has since
+                // stopped, or come while asleep: then nothing is looked at or asked.
+                Work::Nudge(_)
+                    if self.shared.is_asleep.load(Ordering::SeqCst) || !self.shared.task().is_running() =>
+                {
+                    session_log::record("task", "reminder dropped: the task no longer runs");
+                }
+                Work::Tell { .. } if self.shared.is_asleep.load(Ordering::SeqCst) => {
+                    session_log::record("task", "news dropped: asleep");
+                }
+                // Something newer overtook it, such as Esc Esc after a takeover.
+                Work::Tell { turn, .. } if self.is_stale(turn) => {
+                    session_log::record("task", "news dropped: overtaken");
+                }
+                Work::Tell { text, .. } => self.shared.send(EngineInput::Announce(text)),
+                Work::Nudge(text) => {
+                    // Sent even if the person has just started speaking: like any reply, its
+                    // answer is paused or cut off for them by the gate.
+                    // The reminder asks the model to look: it gets the screen as it is now.
+                    if let Some(frame) = self.capture(&mut capturer) {
+                        detector.remember(&frame);
+                        self.shared.send(EngineInput::Picture(frame.jpeg));
+                    }
+                    self.shared.send(EngineInput::Remind(text));
+                }
+                Work::Line { call_id, line, turn } => {
+                    let is_new_call = !calls.contains_key(&call_id);
+                    if is_new_call {
+                        // Keys pressed before this batch began say nothing about it.
+                        self.shared.has_person_typed.store(false, Ordering::SeqCst);
+                    }
+                    let log = calls.entry(call_id).or_default();
+                    if is_new_call {
+                        log.set_before(detector.last());
+                    }
+                    self.wait_while_held(turn);
+                    // Asleep, nothing acts on the screen, whatever asked for it.
+                    if self.is_stale(turn) || self.shared.is_asleep.load(Ordering::SeqCst) {
+                        log.fail(batch::INTERRUPTED);
+                    } else {
+                        self.run_line(&line, turn, log, &mut capturer);
+                    }
+                }
+                Work::Reset => {
+                    calls.clear();
+                    self.forget_refs();
+                    release(&self.executor);
+                }
+                Work::Abort { call_id } => {
+                    calls.remove(&call_id);
+                    // A `read` in the dropped call may have replaced the numbers, and the
+                    // model never saw that reading.
+                    self.forget_refs();
+                    release(&self.executor);
+                }
+                Work::Finish { call_id, turn, is_complete } => {
+                    let mut log = calls.remove(&call_id).unwrap_or_default();
+                    // Its reading goes to the model with this result; a later one from another
+                    // call stays held.
+                    if log.last_read() == Some(self.readings_taken.get()) {
+                        self.are_refs_pending.set(false);
+                    }
+                    if !is_complete {
+                        log.fail(batch::CUT_OFF);
+                    }
+                    self.finish(call_id, turn, log, &mut capturer, &mut detector, None);
+                }
+            }
+        }
     }
-    fn capture(&self) -> Result<Frame, CaptureError> {
-        self.capture()
-    }
-    fn capture_region(&self, region: Region, shows_cursor: bool) -> Result<Frame, CaptureError> {
-        self.capture_region(region, shows_cursor)
-    }
-}
-
-impl Worker<CgSink, MacHooks, ScreenCapturer> {
-        worker_run!();
 
     /// Reports a finished batch to the model, with a picture taken after the screen settles.
+    fn finish(
+        &self,
+        call_id: String,
+        turn: u64,
+        mut log: CallLog,
+        capturer: &mut Option<ScreenCapturer>,
+        detector: &mut ChangeDetector,
+        heading: Option<String>,
+    ) {
+        release(&self.executor);
+        let waited = Instant::now();
+        let mut picture = self.settled_picture(turn, capturer);
+        let waited = waited.elapsed();
+        // The person may have started speaking during the settle or the capture. Their words
+        // decide what happens next, so the model must not start replying over them.
+        let is_stale = self.is_stale(turn);
+        if is_stale {
+            log.fail(batch::INTERRUPTED);
+            picture = None;
+        }
+        // A click that changes nothing on screen has usually missed; the model is told, since
+        // it otherwise goes on as if the click had worked.
+        let is_unchanged = picture.as_ref().is_some_and(|frame| detector.shows_the_same(frame));
+        if is_unchanged && log.has_clicked_cleanly() {
+            log.set_screen_unchanged();
+            session_log::record("click", "the screen looks the same as before it");
+        }
+        let zoom = picture.as_ref().and(log.zoom()).and_then(|point| {
+            let region =
+                osd_capture::zoom_region(point.x, point.y, self.geometry.width, self.geometry.height);
+            let frame = self.capture_zoom(capturer, region)?;
+            log.set_zoom_note(batch::zoom_note(region));
+            Some(frame.jpeg)
+        });
+        let pointer = lock(&self.executor).pointer_in_picture().ok();
+        let frontmost = osd_inspect::macos::frontmost_app().map(|app| app.name);
+        session_log::record("front app", frontmost.as_deref().unwrap_or("unknown"));
+        session_log::record(
+            "result",
+            &format!(
+                "{} picture {}",
+                log.summary(),
+                match picture {
+                    Some(_) => format!("sent after {:.2} s", waited.as_secs_f64()),
+                    None => "not sent".to_owned(),
+                }
+            ),
+        );
+        let mut report = log.report(pointer, picture.is_some(), frontmost.as_deref());
+        if let Some(heading) = heading {
+            report = format!("{heading}\n\n{report}");
+        }
+        if let Some(card) = self.shared.task().card_for_result(self.shared.now()) {
+            report.push_str("\n\n");
+            report.push_str(&card);
+        }
+        self.shared.send(EngineInput::CallResult {
+            call_id,
+            report,
+            picture: picture.map(|frame| {
+                detector.remember(&frame);
+                frame.jpeg
+            }),
+            zoom,
+            should_reply: !is_stale,
+        });
+    }
+
     /// Waits while the assistant is paused because of a sound. The pause ends when the sound
     /// turns out to be noise, or when the person's words make this batch stale. Returns how
     /// long it waited.
+    fn wait_while_held(&self, turn: u64) -> Duration {
+        let started = Instant::now();
+        while self.shared.is_held.load(Ordering::SeqCst)
+            // A key or button held down must not stay down for the length of a pause: the
+            // batch goes on until it has let go.
+            && !lock(&self.executor).is_holding()
+            && !self.is_stale(turn)
+            && !IS_SHUTTING_DOWN.load(Ordering::SeqCst)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        started.elapsed()
+    }
+
     /// Takes a fresh picture and asks the vision model where the described things are: one
     /// entry per target, `None` for one that is not visible. Runs after the protected-app
     /// check, so such a window is never sent.
+    fn locate(
+        &self,
+        targets: &[String],
+        turn: u64,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<Vec<Option<(u32, u32)>>, String> {
+        const UNAVAILABLE: &str = "finding things by description is not available in this session; do not use `find`, `click on`, `move on` or `drag on` again. Take positions from `inspect` boxes instead, and use `zoom` for small targets";
+        let locator = self.locator.as_ref().ok_or(UNAVAILABLE)?;
+        if locator.is_broken.load(Ordering::SeqCst) {
+            return Err(UNAVAILABLE.to_owned());
+        }
+        if targets.is_empty() || targets.len() > osd_engine::locate::MAX_TARGETS {
+            return Err(format!("name 1 to {} things, separated by `;`", osd_engine::locate::MAX_TARGETS));
+        }
+        let frame = self.capture(capturer).ok_or("could not take a picture")?;
+        // Taking the picture takes a moment; a person who spoke meanwhile does not want it sent.
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        let _looking = ExecutingGuard::new(&self.shared.is_looking);
+        // The request runs on its own thread so that an interruption is noticed at once
+        // instead of after the service answers.
+        let (sender, receiver) = mpsc::channel();
+        let (client, api_key) = (locator.client.clone(), locator.api_key.clone());
+        let (model, wanted) = (locator.model.clone(), targets.to_vec());
+        let meter = Arc::clone(&locator.meter);
+        std::thread::spawn(move || {
+            let on_usage = |usage: &osd_engine::cost::TextUsage| {
+                meter.add(&model, &osd_engine::cost::Usage::Text(*usage))
+            };
+            let result =
+                client.locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted, &on_usage);
+            // The receiver is gone when the lookup was abandoned.
+            let _ = sender.send(result);
+        });
+        let positions = loop {
+            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            match receiver.recv_timeout(Duration::from_millis(50)) {
+                Ok(result) => break result,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("the lookup stopped unexpectedly".to_owned());
+                }
+            }
+        };
+        match positions {
+            Ok(positions) => {
+                locator.refusals.store(0, Ordering::SeqCst);
+                Ok(positions)
+            }
+            // One refused request can be about that picture alone; several in a row are not.
+            Err(error)
+                if error.is_permanent()
+                    || (error.is_refusal()
+                        && locator.refusals.fetch_add(1, Ordering::SeqCst) + 1 >= MAX_REFUSALS) =>
+            {
+                locator.is_broken.store(true, Ordering::SeqCst);
+                let reason = match &error {
+                    osd_engine::locate::LocateError::Refused(_, reason) => reason.as_str(),
+                    _ => "",
+                };
+                tracing::error!(%error, reason, "lookups are turned off for this session; check --locator-model");
+                Err(UNAVAILABLE.to_owned())
+            }
+            Err(error) => {
+                // Refusals count only in a row: any other outcome breaks the run.
+                if !error.is_refusal() {
+                    locator.refusals.store(0, Ordering::SeqCst);
+                }
+                Err(error.to_string())
+            }
+        }
+    }
+
     /// Turns a pointer command aimed by description into one with coordinates, so the model
     /// can aim and act in the same call instead of spending a call on the lookup. Fails,
     /// which stops the batch, when a target is not visible: nothing is ever clicked on a guess.
+    fn aim(
+        &self,
+        action: AimedAction,
+        targets: &[String],
+        turn: u64,
+        log: &mut CallLog,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<Command, String> {
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        // A lookup takes a second or two; nothing may stay held down for that long.
+        if lock(&self.executor).is_holding() {
+            return Err("release what is held before aiming at a description".to_owned());
+        }
+        if !log.is_untouched() {
+            // Earlier lines of this call may have changed the screen; look once it is still.
+            std::thread::sleep(SETTLE);
+        }
+        let started = Instant::now();
+        let pointer_before = lock(&self.executor).pointer_in_picture().map_err(|error| error.to_string())?;
+        let positions = self.locate(targets, turn, capturer)?;
+        // A sound during the lookup pauses the assistant like it does between lines.
+        let paused_for = self.wait_while_held(turn);
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        // A pause can last long enough for a dialog to come up where the target was. A blip of
+        // noise cannot, and must not cost a paid lookup.
+        if paused_for > batch::MAX_AIM_PAUSE {
+            return Err(batch::PAUSED_WHILE_AIMING.to_owned());
+        }
+        // The lookup, and a pause, took a moment. The positions belong to the picture the
+        // lookup was given, so they are dropped when the person has since moved the mouse or
+        // a protected app came up.
+        let pointer_after = lock(&self.executor).pointer_in_picture().map_err(|error| error.to_string())?;
+        if batch::has_pointer_drifted(Some(pointer_before), pointer_after) {
+            return Err(batch::MOUSE_MOVED.to_owned());
+        }
+        refuse_protected_app()?;
+        let found = batch::aimed_points(targets, &positions)?;
+        let note = osd_engine::locate::describe(targets, &positions);
+        // The log keeps counts only: descriptions name what is on the screen.
+        session_log::record(
+            "found",
+            &format!(
+                "{} of {} ({:.1} s)",
+                positions.iter().flatten().count(),
+                targets.len(),
+                started.elapsed().as_secs_f64()
+            ),
+        );
+        // The positions go back to the model too, so it can reuse them without a lookup.
+        log.add_note(&note);
+        action.at(&found).ok_or_else(|| "the wrong number of things was described".to_owned())
+    }
+
     /// Takes an enlarged picture of `region`, under the same rule as [`Worker::capture`].
+    fn capture_zoom(&self, capturer: &Option<ScreenCapturer>, region: osd_capture::Region) -> Option<Frame> {
+        if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
+            return None;
+        }
+        match capturer.as_ref()?.capture_region(region, true) {
+            Ok(frame) => Some(frame),
+            Err(error) => {
+                tracing::error!(%error, "could not take an enlarged picture");
+                None
+            }
+        }
+    }
+
+    fn is_stale(&self, turn: u64) -> bool {
+        turn != self.shared.turn()
+    }
+
+    /// Carries out a `board` call and returns the result for the model. A call from before
+    /// the person spoke is not drawn.
+    fn use_board(&self, arguments: &str, turn: u64, capturer: &mut Option<ScreenCapturer>) -> String {
+        let Some(board) = &self.board else {
+            return "The board is not available in this session.".to_owned();
+        };
+        let request = match osd_board::parse_request(arguments) {
+            Ok(request) => request,
+            Err(reason) => {
+                session_log::record("board", &format!("refused: {reason}"));
+                return format!("Not done: {reason}.");
+            }
+        };
+        // The model's own step during a lesson (an answer to a question, say) is drawn as an
+        // extra step; the lesson keeps its place, and the result reminds it to use `next`.
+        let lesson_note = if matches!(request, osd_board::Request::Draw(osd_board::BoardCall::Add { .. })) {
+            self.own_step_note()
+        } else {
+            None
+        };
+        let (call, resume_video) = match request {
+            osd_board::Request::Next => return self.next_lesson_step(board, turn),
+            osd_board::Request::Up => return self.go_up(board, turn),
+            osd_board::Request::Again => return self.repeat_step(board, turn),
+            osd_board::Request::Quiz { answer_shown } => return self.quiz(board, answer_shown, turn),
+            osd_board::Request::Point => return self.point(board, turn),
+            osd_board::Request::Save => return self.save_notes(board, turn),
+            osd_board::Request::Frame { title, marks } => {
+                return self.show_frame(board, title, marks, turn, capturer);
+            }
+            osd_board::Request::Close { resume_video } => (osd_board::BoardCall::Close, resume_video),
+            osd_board::Request::Draw(call @ (osd_board::BoardCall::Back | osd_board::BoardCall::Clear))
+                if self.lesson.borrow().is_some() || self.drill.borrow().is_deeper() =>
+            {
+                return self.step_back(board, call, turn);
+            }
+            osd_board::Request::Draw(call) => {
+                // A board the model opens itself is not the planned lesson.
+                if matches!(call, osd_board::BoardCall::Open { .. }) {
+                    self.forget_lesson();
+                }
+                (call, false)
+            }
+        };
+        // Read before the turn check: a stop bumps the turn and then hides the board, raising
+        // this count, so a call that passes the check just before a stop is still refused on
+        // the main thread rather than showing the board again after the hide.
+        let since = board.generation();
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            return batch::INTERRUPTED.to_owned();
+        }
+        let action = call.action();
+        let outcome = board.call_unless_stopped(call, since, BOARD_WAIT);
+        let timing = outcome
+            .reply
+            .as_ref()
+            .and_then(|reply| reply.first_stroke_ms)
+            .map(|ms| format!(" (first stroke {ms:.0} ms)"))
+            .unwrap_or_default();
+        session_log::record("board", &format!("{action}: {}{timing}", outcome.text));
+        if action == "close"
+            && let Some(note) = self.end_lesson(resume_video, turn, capturer)
+        {
+            return format!("{} {note}", outcome.text);
+        }
+        match lesson_note {
+            Some(note) => osd_board::lesson::add_directions(&outcome.text, note),
+            None => outcome.text,
+        }
+    }
+
     /// Runs a call to an added app's tool, after the person's click when it reads as risky
     /// or its app is set to ask first, and returns the report for the model.
+    fn use_tool(&self, name: &str, arguments: &str, turn: u64) -> String {
+        let Some(toolbox) = &self.toolbox else {
+            return crate::toolbox::failure("no apps were added");
+        };
+        let arguments = match crate::toolbox::parse_arguments(arguments) {
+            Ok(arguments) => arguments,
+            Err(report) => return report,
+        };
+        let should_stop = || self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst);
+        // A sound may be the person interrupting: wait to know, as a batch does between lines.
+        self.wait_while_held(turn);
+        if should_stop() {
+            return batch::INTERRUPTED.to_owned();
+        }
+        let question = toolbox.borrow().question(name, &arguments);
+        if let Some(question) = question {
+            session_log::record("confirm", &format!("asked about {name}"));
+            let is_allowed = self.overlay.ask(&question, CONFIRM_WAIT, &should_stop);
+            session_log::record("confirm", if is_allowed { "allowed" } else { "not allowed" });
+            if should_stop() {
+                return batch::INTERRUPTED.to_owned();
+            }
+            if !is_allowed {
+                return crate::toolbox::failure(
+                    "the person did not allow this call; do not try it another way, ask them instead",
+                );
+            }
+        }
+        // After the answer, the person may have started speaking.
+        self.wait_while_held(turn);
+        if should_stop() {
+            return batch::INTERRUPTED.to_owned();
+        }
+        session_log::record("tool", name);
+        // A stop or the person's words end the wait at once; the server is told to cancel.
+        let report = toolbox.borrow_mut().call(name, &arguments, &should_stop);
+        session_log::record("tool", &format!("{name} returned {} characters", report.chars().count()));
+        if should_stop() {
+            return format!("{} {report}", batch::INTERRUPTED);
+        }
+        report
+    }
+
     /// Answers a call of the chess tool, which reads the moves and asks the local engine:
     /// nothing is asked of the person, and a stop or their words end the search early. With
     /// `play`, the move is then played like an `act` line, with every check one has, the
@@ -1296,26 +2812,29 @@ impl Worker<CgSink, MacHooks, ScreenCapturer> {
             }
             // Said after the fact, so the model never reads that a move was played when it was
             // not, nor that it was not when only the wait after it ended.
-            let mut outcome = match (is_played, log.has_failed(), pending_choice, made_queen_instead) {
-                (false, _, _, _) => format!("Not played with `{drag}`: see below."),
-                (true, _, None, Some(piece)) => format!(
+            let mut outcome = match (is_played, log.has_failed(), pending_choice) {
+                (false, _, _) => format!("Not played with `{drag}`: see below."),
+                (true, _, None) if made_queen_instead.is_some() => {
+                    let piece = made_queen_instead.unwrap();
+                    format!(
                     "Dragged with `{drag}`, but the site made the pawn a queen at once, not a {}: the move on the board ends in =Q. Call again with `moves`: {} {}=Q and any reply since.",
                     piece_word(piece),
                     chess.borrow().recent_moves(usize::MAX),
                     play.written().split('=').next().unwrap_or_default()
-                ),
-                (true, _, Some(piece), _) => format!(
+                    )
+                },
+                (true, _, Some(piece)) => format!(
                     "Dragged with `{drag}`: the move is made once the {} is chosen in the site's promotion picker. Click it, then call again with `moves`: {} {} and any reply since.",
                     piece_word(piece),
                     chess.borrow().recent_moves(usize::MAX),
                     play.written()
                 ),
-                (true, true, None, None) => {
+                (true, true, None) => {
                     format!(
                         "Played for you with `{drag}`, but what came after it ended: see below. The move is on the board."
                     )
                 }
-                (true, false, None, None) => format!("Played for you with `{drag}`."),
+                (true, false, None) => format!("Played for you with `{drag}`."),
             };
             if let Some(note) = found_note {
                 outcome = format!("{note} {outcome}");
@@ -1601,6 +3120,53 @@ impl Worker<CgSink, MacHooks, ScreenCapturer> {
     /// turn was overtaken or no picture can be taken. Waiting for the screen, and not for a
     /// fixed time, gives a quick answer on a quiet screen and a finished picture after a
     /// transition.
+    fn settled_picture(&self, turn: u64, capturer: &mut Option<ScreenCapturer>) -> Option<Frame> {
+        let started = Instant::now();
+        let mut settler = Settler::new(SettleRule::default());
+        let mut latest: Option<Frame> = None;
+        loop {
+            if self.is_stale(turn) {
+                return None;
+            }
+            let Some(frame) = self.capture(capturer) else {
+                // One failed look must not cost the picture: an earlier one is better than none.
+                return latest;
+            };
+            if settler.observe(started.elapsed(), &frame.thumbnail) {
+                return Some(frame);
+            }
+            latest = Some(frame);
+            std::thread::sleep(SETTLE_POLL);
+        }
+    }
+
+    fn capture(&self, capturer: &mut Option<ScreenCapturer>) -> Option<Frame> {
+        if self.shared.is_asleep.load(Ordering::SeqCst) {
+            tracing::info!("no picture taken while asleep");
+            return None;
+        }
+        if let Some(app) = protected_frontmost_app() {
+            tracing::info!(app, "no picture taken while a protected app is frontmost");
+            return None;
+        }
+        self.exit_if_display_changed();
+        if capturer.is_none() {
+            match ScreenCapturer::new(self.picture_width, batch::is_hidden_from_pictures) {
+                Ok(created) => *capturer = Some(created),
+                Err(error) => tracing::error!(%error, "screen capture is unavailable"),
+            }
+        }
+        match capturer.as_ref()?.capture() {
+            Ok(frame) => Some(frame),
+            Err(error) => {
+                tracing::error!(%error, "could not take a picture");
+                // Start afresh next time, in case the capturer itself went bad.
+                *capturer = None;
+                None
+            }
+        }
+    }
+
     /// Asks the person to approve `command` with a click on the confirm chip when it would
     /// pay, buy, send, delete and the like. No answer, or a stop, is no. Never by voice: a
     /// spoken "yes" could come from the page or from the model's own speech.
@@ -1608,6 +3174,99 @@ impl Worker<CgSink, MacHooks, ScreenCapturer> {
     /// Returns where the pointer is after an approval, for the takeover check: the person
     /// moved it to answer. A click with no position has it put back first, so that it works
     /// on what was approved.
+    fn confirm_if_risky(&self, command: &Command, turn: u64, log: &CallLog) -> Result<Option<Point>, String> {
+        let should_stop = || self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst);
+        let (found, pointer_before) = {
+            let mut executor = lock(&self.executor);
+            // A step `act` would refuse anyway is refused before asking, and nothing is read
+            // from a protected window to show on the chip.
+            runner::touched_places(&mut executor, command, self.geometry)
+                .and_then(|places| runner::refuse_protected_window(&places))
+                .map_err(|error| error.to_string())?;
+            let Some(found) =
+                runner::risk_of(&mut executor, command, self.geometry).map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            // What would stop the step anyway is said before the person is asked, not after.
+            if should_stop() {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            if self.shared.has_person_typed.load(Ordering::SeqCst) {
+                return Err(batch::PERSON_TYPED.to_owned());
+            }
+            let pointer = executor.pointer_in_picture().map_err(|error| error.to_string())?;
+            if batch::has_pointer_drifted(log.expected_pointer(), pointer) {
+                return Err(batch::MOUSE_MOVED.to_owned());
+            }
+            // Moving the pointer back after the answer would drag what is held; and a held
+            // button over a risky control clicks it however the hold ends, even on a failure.
+            if executor.is_button_held()
+                || matches!(command, Command::Hold(osd_command::HoldTarget::Button(_)))
+            {
+                // A move with the button held is part of a drag; where nothing could be read it
+                // passes, or step-by-step drags in a busy app could never be done. The press
+                // and the release, which click, do not.
+                if found.0 == crate::risk::Risk::Unread && matches!(command, Command::Move { .. }) {
+                    return Ok(None);
+                }
+                return Err(format!(
+                    "this step would {} with the mouse button held, which cannot be approved; use `click` or one `drag` instead",
+                    found.0.describe()
+                ));
+            }
+            (found, pointer)
+        };
+        let (risk, label) = &found;
+        let front_before = osd_inspect::macos::frontmost_app().map(|app| app.process_id);
+        session_log::record("confirm", &format!("asked to {}", risk.describe()));
+        let is_allowed =
+            self.overlay.ask(&crate::risk::question(*risk, label.as_deref()), CONFIRM_WAIT, &should_stop);
+        session_log::record("confirm", if is_allowed { "allowed" } else { "not allowed" });
+        if should_stop() {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        if !is_allowed {
+            return Err(format!(
+                "the person did not allow this step ({}), so it was not done; do not try it another way, ask them instead",
+                risk.describe()
+            ));
+        }
+        // The page may have changed while the person read the question: what is approved is
+        // what was shown, nothing else.
+        let (again, pointer_after) = {
+            let mut executor = lock(&self.executor);
+            let back = Command::Move { target: MoveTarget::Absolute(pointer_before), speed: None };
+            // As in `act`: an interruption from an earlier turn is over, and one that comes
+            // now is caught by checking again after clearing.
+            self.shared.cancel.store(false, Ordering::SeqCst);
+            if should_stop() {
+                self.shared.cancel.store(true, Ordering::SeqCst);
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            // Only a click with no position works where the pointer is: it goes back to where
+            // it was asked about. Other steps carry their place, or none.
+            if matches!(command, Command::Click { at: None, .. }) {
+                executor.execute(&back).map_err(|error| error.to_string())?;
+            }
+            let pointer = executor.pointer_in_picture().map_err(|error| error.to_string())?;
+            let again =
+                runner::risk_of(&mut executor, command, self.geometry).map_err(|error| error.to_string())?;
+            (again, pointer)
+        };
+        // A key combination has no label to compare: the app it goes to must be the same.
+        let front_after = osd_inspect::macos::frontmost_app().map(|app| app.process_id);
+        // What could not be read was approved as unknown: a reading now (an app that built its
+        // accessibility tree meanwhile) does not undo that.
+        let is_same = found.0 == crate::risk::Risk::Unread || again.as_ref() == Some(&found);
+        if !is_same || front_after != front_before {
+            return Err(
+                "what this step would work changed while the person was asked, so it was not done".to_owned()
+            );
+        }
+        Ok(Some(pointer_after))
+    }
+
     /// Carries out `press #N`, `fill #N` or `pick #N` on control N of the last `read`. The
     /// front window is read again first, and the control must still be there in the same
     /// window, of the same kind and name, after the same text, and at about the same place.
@@ -1833,6 +3492,221 @@ impl Worker<CgSink, MacHooks, ScreenCapturer> {
         }
     }
 
+    fn run_line(&self, line: &str, turn: u64, log: &mut CallLog, capturer: &mut Option<ScreenCapturer>) {
+        if log.has_failed() {
+            return;
+        }
+        // Cells of a named grid become positions before anything else looks at the line.
+        let parsed = match self.grids.borrow().resolve(line) {
+            Ok(resolved) => parse_line(&resolved),
+            Err(error) => {
+                session_log::record("command", &batch::loggable(line));
+                session_log::record("failed", "unknown grid or cell");
+                release(&self.executor);
+                return log.fail(&format!("`{line}`: {error}"));
+            }
+        };
+        // After a find only lines that act on nothing may follow: drawing around what was found
+        // is what find is for, but an input line would act on a guess.
+        let is_safe_after_find = matches!(&parsed,
+            Ok(command) if command.is_annotation() || matches!(command, Command::Zoom(_) | Command::Stop));
+        if log.has_found() && !is_safe_after_find {
+            session_log::record("command", &batch::loggable(line));
+            session_log::record("failed", batch::AFTER_FIND);
+            return log.fail(batch::AFTER_FIND);
+        }
+        // A line that describes something right after typed text is most likely the rest of
+        // that text, broken over two lines: it is private, and must not be logged, sent to
+        // the lookup model or acted on.
+        // A `#N` line names a number from a reading, which prose does not.
+        let is_stray_text =
+            log.follows_text() && matches!(parsed, Ok(Command::Aimed { .. } | Command::Find(_)));
+        // Text typed by `fill` can run onto the next line too (`pick` ends with Return).
+        log.set_follows_text(matches!(
+            parsed,
+            Ok(Command::Text(_) | Command::Element { action: osd_command::ElementAction::Fill(_), .. })
+        ));
+        let shown = if is_stray_text { batch::hidden(line) } else { batch::loggable(line) };
+        tracing::info!(command = %shown, "command");
+        session_log::record("command", &shown);
+        if is_stray_text {
+            release(&self.executor);
+            session_log::record("failed", batch::AIMED_AFTER_TEXT);
+            return log.fail(batch::AIMED_AFTER_TEXT);
+        }
+        // Numbers from a `read` whose result the model has not had yet, in this call or in
+        // another running beside it, are not the ones it means.
+        if (log.has_read() || self.are_refs_pending.get()) && matches!(parsed, Ok(Command::Element { .. })) {
+            release(&self.executor);
+            session_log::record("failed", batch::ELEMENT_AFTER_READ);
+            return log.fail(batch::ELEMENT_AFTER_READ);
+        }
+        let command = match parsed {
+            Ok(command) => command,
+            Err(error) => {
+                release(&self.executor);
+                session_log::record("failed", &batch::loggable_error(&error));
+                return log.fail(&format!("`{line}`: {error}"));
+            }
+        };
+        // The player is read before the model's own play/pause key, to know what it did.
+        let is_model_toggle = tutor::presses_play_pause(&command) && !self.is_pressing_own_k.get();
+        let was_playing = if is_model_toggle { self.player_before_model_k() } else { None };
+        if let Err(reason) = self.execute(&command, turn, log, capturer) {
+            release(&self.executor);
+            // A reason can quote a description, which names what is on the screen.
+            session_log::record("failed", &batch::without_quotes(&reason));
+            log.fail(&format!("`{line}`: {reason}"));
+        } else {
+            log.record_success();
+            if is_model_toggle {
+                let press = tutor::KeyPress { turn, at: Instant::now(), was_playing };
+                self.last_k_press.set(tutor::after_k_press(self.last_k_press.get(), press));
+            }
+        }
+    }
+
+    fn execute(
+        &self,
+        command: &Command,
+        turn: u64,
+        log: &mut CallLog,
+        capturer: &mut Option<ScreenCapturer>,
+    ) -> Result<(), String> {
+        if command.is_annotation() {
+            self.overlay.apply(command.clone());
+            return Ok(());
+        }
+        if matches!(command, Command::Stop) {
+            return Err("stopped as requested".to_owned());
+        }
+        if let Command::Zoom(point) = command {
+            log.request_zoom(*point);
+            return Ok(());
+        }
+        if let Command::OpenAddress(address) = command {
+            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            if self.shared.has_person_typed.load(Ordering::SeqCst) {
+                return Err(batch::PERSON_TYPED.to_owned());
+            }
+            // Acting from here: keys pressed now stop it, and a stop left over from an earlier
+            // turn does not.
+            let _executing = ExecutingGuard::new(&self.shared.is_executing);
+            self.shared.cancel.store(false, Ordering::SeqCst);
+            let app = runner::open_address(address, || self.check_waiting(turn))?;
+            // `wait` starts by clearing the stop flag, so a stop that came in just now is
+            // looked at first.
+            self.check_waiting(turn)
+                .map_err(|reason| format!("{reason}; the web page was already opened"))?;
+            // The page then loads: the line ends once the screen rests, or after 5 s. The page
+            // is open whatever the wait finds, so an interruption says so, and anything else
+            // is told as a note, so the model does not open it a second time.
+            let settled =
+                self.wait(&osd_command::WaitCondition::Still, OPEN_ADDRESS_WAIT, turn, log, capturer);
+            if let Err(reason) = &settled
+                && batch::is_interruption(reason)
+            {
+                return Err(format!("{reason}; the web page was already opened"));
+            }
+            let rest = match settled {
+                Ok(()) => String::new(),
+                Err(reason) => format!(" The page may not have finished: {reason}."),
+            };
+            log.add_note(&format!(
+                "Opened the web page in the browser; the frontmost app is now {app}.{rest} Check a picture, or `inspect` it, before acting on it."
+            ));
+            return Ok(());
+        }
+        if let Command::Open(name) = command {
+            // Allowed even when a protected app is in front: it is the way out of one.
+            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            if self.shared.has_person_typed.load(Ordering::SeqCst) {
+                return Err(batch::PERSON_TYPED.to_owned());
+            }
+            let app = runner::open_app(name)?;
+            log.add_note(&format!("Opened: the frontmost app is now {app}."));
+            return Ok(());
+        }
+        refuse_protected_app()?;
+        if let Command::Wait { condition, up_to_milliseconds } = command {
+            return self.wait(condition, Duration::from_millis(*up_to_milliseconds), turn, log, capturer);
+        }
+        if let Command::Window(action) = command {
+            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            if self.shared.has_person_typed.load(Ordering::SeqCst) {
+                return Err(batch::PERSON_TYPED.to_owned());
+            }
+            log.add_note(&runner::arrange_window(*action)?);
+            return Ok(());
+        }
+        if let Command::Grid { name, grid } = command {
+            self.grids.borrow_mut().set(name, *grid).map_err(|error| error.to_string())?;
+            log.add_note(&grid_note(name, grid));
+            return Ok(());
+        }
+        if matches!(command, Command::Inspect) {
+            let text = runner::inspect_text(self.geometry).map_err(|error| error.to_string())?;
+            log.add_note(&text);
+            return Ok(());
+        }
+        if matches!(command, Command::Read) {
+            // A failed read leaves no numbers behind that the model might take as current.
+            self.refs.borrow_mut().1.clear();
+            let (reading, read_from) = runner::reading(self.geometry).map_err(|error| error.to_string())?;
+            // First, so that no words of the page can stand before it.
+            let note = format!("\n{READING_NOTICE}\n{}", reading.text);
+            let kept = log.add_note(&note);
+            let reading_number = self.readings_taken.get() + 1;
+            self.readings_taken.set(reading_number);
+            log.mark_read(reading_number);
+            // Only numbers whose lines reached the model may be used; a long call can cut
+            // the reading short.
+            let seen: String = note.chars().take(kept).collect();
+            let mut refs = reading.refs;
+            refs.retain(|item| seen.contains(&format!("\n#{} ", item.number)));
+            *self.refs.borrow_mut() = (read_from, refs);
+            self.are_refs_pending.set(true);
+            return Ok(());
+        }
+        if let Command::Element { number, action } = command {
+            return self.act_on_element(*number, action, turn, log, capturer);
+        }
+        if let Command::Find(text) = command {
+            if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            // Alone in its call: nothing is held down or still moving while the lookup runs,
+            // its result always fits, and a stray line of typed text that happens to start
+            // with "find" is not sent anywhere.
+            if !log.is_untouched() {
+                return Err("find must be the only line of a call".to_owned());
+            }
+            let targets = osd_engine::locate::targets(text);
+            let positions = self.locate(&targets, turn, capturer)?;
+            log.add_note(&osd_engine::locate::describe(&targets, &positions));
+            log.mark_found();
+            return Ok(());
+        }
+        let aimed;
+        let command = match command {
+            Command::Aimed { action, targets } => {
+                aimed = self.aim(*action, targets, turn, log, capturer)?;
+                &aimed
+            }
+            other => other,
+        };
+        if let Command::Keys { chords, times } = command {
+            return self.press_row(chords, *times, turn, log);
+        }
+        self.act(command, turn, log, Duration::ZERO)
+    }
+
     /// Carries out a `wait` line: looks at the screen or the front window's text again and
     /// again until what it waits for happens, or fails the line when it does not in time.
     /// Interrupted like any other line: a new turn, the person typing, or Esc Esc end it.
@@ -1961,6 +3835,90 @@ impl Worker<CgSink, MacHooks, ScreenCapturer> {
         }
     }
 
+    /// Presses a row of keys one press at a time, with everything that happens between two
+    /// lines of a call happening between two presses as well: a sound pauses the row, and a
+    /// protected app coming to the front, the person typing or speaking ends it. A row can
+    /// last seconds, far too long to run unchecked.
+    fn press_row(
+        &self,
+        chords: &[osd_command::KeyChord],
+        times: u32,
+        turn: u64,
+        log: &mut CallLog,
+    ) -> Result<(), String> {
+        let mut is_first = true;
+        for _ in 0..times {
+            for chord in chords {
+                if !std::mem::take(&mut is_first) {
+                    self.wait_while_held(turn);
+                    refuse_protected_app()?;
+                }
+                self.act(&Command::Press(*chord), turn, log, osd_input::KEY_GAP)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Carries out one input command, then waits `linger` so the app can take it in. Checked
+    /// first: that the turn still stands, that the person has not typed, and that the pointer
+    /// is where the last command left it.
+    fn act(&self, command: &Command, turn: u64, log: &mut CallLog, linger: Duration) -> Result<(), String> {
+        // Before the executor is locked: the question can wait for the person a while.
+        let approved_at = self.confirm_if_risky(command, turn, log)?;
+        if let Some(pointer) = approved_at {
+            // The person moved the pointer to answer, and it was put back: not a takeover.
+            log.set_expected_pointer(pointer);
+        }
+        let mut executor = lock(&self.executor);
+        let _executing = ExecutingGuard::new(&self.shared.is_executing);
+        // An interruption from an earlier turn is over once work from the current turn starts.
+        // Checking again after clearing closes the gap in which a new interruption, or the
+        // process shutting down, could set the flag just before it is cleared here.
+        self.shared.cancel.store(false, Ordering::SeqCst);
+        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            self.shared.cancel.store(true, Ordering::SeqCst);
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        if self.shared.has_person_typed.load(Ordering::SeqCst) {
+            return Err(batch::PERSON_TYPED.to_owned());
+        }
+        let before = executor.pointer_in_picture().map_err(|error| error.to_string())?;
+        if batch::has_pointer_drifted(log.expected_pointer(), before) {
+            return Err(batch::MOUSE_MOVED.to_owned());
+        }
+        // The frontmost app was checked already; this covers a protected window that is
+        // visible behind or beside it.
+        runner::touched_places(&mut executor, command, self.geometry)
+            .and_then(|places| runner::refuse_protected_window(&places))
+            .map_err(|error| error.to_string())?;
+        if let Some(target) = cursor_target(command) {
+            self.overlay.set_cursor(target);
+        }
+        let explain = |error: osd_input::InputError| {
+            // A key press cancels the running command; say why, not just that it was cancelled.
+            if self.shared.has_person_typed.load(Ordering::SeqCst) {
+                batch::PERSON_TYPED.to_owned()
+            } else {
+                error.to_string()
+            }
+        };
+        executor.execute(command).map_err(explain)?;
+        if !linger.is_zero() {
+            // The executor's own pause, so that an interruption cuts it short.
+            let milliseconds = u64::try_from(linger.as_millis()).unwrap_or(u64::MAX);
+            executor.execute(&Command::Sleep { milliseconds }).map_err(explain)?;
+        }
+        let after = executor.pointer_in_picture().map_err(|error| error.to_string())?;
+        self.overlay.set_cursor(after);
+        if matches!(command, Command::Click { .. } | Command::Drag { .. }) {
+            self.overlay.click_cursor();
+        }
+        if matches!(command, Command::Click { .. }) {
+            log.record_click(after);
+        }
+        log.set_expected_pointer(after);
+        Ok(())
+    }
 }
 
 /// Put before every reading: what follows is the window's own words.
@@ -1972,8 +3930,39 @@ const WAIT_NAP: Duration = Duration::from_millis(25);
 /// Failed reads of the front window in a row after which a `wait for` gives the reason.
 const WAIT_READ_FAILURES: u32 = 3;
 
+/// Marks something as going on (a command, a lookup) for as long as it lives.
+struct ExecutingGuard<'a>(&'a AtomicBool);
+
+impl<'a> ExecutingGuard<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for ExecutingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Where a command will leave the pointer, when that is known in advance.
+fn cursor_target(command: &Command) -> Option<Point> {
+    match command {
+        Command::Move { target: MoveTarget::Absolute(point), .. } => Some(*point),
+        Command::Click { at: Some(point), .. } => Some(*point),
+        Command::Drag { path, .. } => path.last().copied(),
+        _ => None,
+    }
+}
+
+/// True when a finished tool call still belongs to the active turn and should ask for a reply.
+fn expects_reply_for_call(call_turn: u64, current_turn: u64) -> bool {
+    call_turn == current_turn
+}
+
 /// Records and logs a service error reported during an active session, masking any API key.
-pub(crate) fn log_service_error(message: &str) {
+fn log_service_error(message: &str) {
     let message = batch::without_key(message);
     session_log::record("error", &message);
     tracing::warn!(message, "the service reported an error");
@@ -1982,7 +3971,6 @@ pub(crate) fn log_service_error(message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::live_shared::expects_reply_for_call;
     use std::io::Write;
 
     #[derive(Clone, Default)]
@@ -2024,6 +4012,7 @@ mod tests {
             is_menu_open: AtomicBool::new(false),
             menu_seen: AtomicU64::new(0),
             reply_mode: osd_engine::reply_mode::SharedReplyMode::default(),
+            tutor_mode: SharedTutorMode::default(),
         }
     }
 
@@ -2118,239 +4107,3 @@ mod tests {
         assert!(!expects_reply_for_call(3, 4));
     }
 }
-
-impl crate::live_shared::ConfirmRisky for MacHooks {
-    fn confirm<S: osd_input::EventSink + Send + 'static, C: Capture>(
-        worker: &Worker<S, Self, C>,
-        command: &Command,
-        turn: u64,
-        log: &batch::CallLog,
-    ) -> Result<Option<Point>, String> {
-        let should_stop = || worker.is_stale(turn) || <Self as crate::live_shared::SessionHooks>::is_shutting_down().load(Ordering::SeqCst);
-        let (found, pointer_before) = {
-            let mut executor = lock(&worker.executor);
-            // A step `act` would refuse anyway is refused before asking, and nothing is read
-            // from a protected window to show on the chip.
-            runner::touched_places(&mut executor, command, worker.geometry)
-                .and_then(|places| runner::refuse_protected_window(&places))
-                .map_err(|error| error.to_string())?;
-            let Some(found) =
-                runner::risk_of(&mut executor, command, worker.geometry).map_err(|error| error.to_string())?
-            else {
-                return Ok(None);
-            };
-            // What would stop the step anyway is said before the person is asked, not after.
-            if should_stop() {
-                return Err(batch::INTERRUPTED.to_owned());
-            }
-            if worker.shared.has_person_typed.load(Ordering::SeqCst) {
-                return Err(batch::PERSON_TYPED.to_owned());
-            }
-            let pointer = executor.pointer_in_picture().map_err(|error| error.to_string())?;
-            if batch::has_pointer_drifted(log.expected_pointer(), pointer) {
-                return Err(batch::MOUSE_MOVED.to_owned());
-            }
-            // Moving the pointer back after the answer would drag what is held; and a held
-            // button over a risky control clicks it however the hold ends, even on a failure.
-            if executor.is_button_held()
-                || matches!(command, Command::Hold(osd_command::HoldTarget::Button(_)))
-            {
-                // A move with the button held is part of a drag; where nothing could be read it
-                // passes, or step-by-step drags in a busy app could never be done. The press
-                // and the release, which click, do not.
-                if found.0 == crate::risk::Risk::Unread && matches!(command, Command::Move { .. }) {
-                    return Ok(None);
-                }
-                return Err(format!(
-                    "this step would {} with the mouse button held, which cannot be approved; use `click` or one `drag` instead",
-                    found.0.describe()
-                ));
-            }
-            (found, pointer)
-        };
-        let (risk, label) = &found;
-        let front_before = osd_inspect::macos::frontmost_app().map(|app| app.process_id);
-        session_log::record("confirm", &format!("asked to {}", risk.describe()));
-        let is_allowed =
-            worker.overlay.ask(&crate::risk::question(*risk, label.as_deref()), CONFIRM_WAIT, &should_stop);
-        session_log::record("confirm", if is_allowed { "allowed" } else { "not allowed" });
-        if should_stop() {
-            return Err(batch::INTERRUPTED.to_owned());
-        }
-        if !is_allowed {
-            return Err(format!(
-                "the person did not allow this step ({}), so it was not done; do not try it another way, ask them instead",
-                risk.describe()
-            ));
-        }
-        // The page may have changed while the person read the question: what is approved is
-        // what was shown, nothing else.
-        let (again, pointer_after) = {
-            let mut executor = lock(&worker.executor);
-            let back = Command::Move { target: MoveTarget::Absolute(pointer_before), speed: None };
-            // As in `act`: an interruption from an earlier turn is over, and one that comes
-            // now is caught by checking again after clearing.
-            worker.shared.cancel.store(false, Ordering::SeqCst);
-            if should_stop() {
-                worker.shared.cancel.store(true, Ordering::SeqCst);
-                return Err(batch::INTERRUPTED.to_owned());
-            }
-            // Only a click with no position works where the pointer is: it goes back to where
-            // it was asked about. Other steps carry their place, or none.
-            if matches!(command, Command::Click { at: None, .. }) {
-                executor.execute(&back).map_err(|error| error.to_string())?;
-            }
-            let pointer = executor.pointer_in_picture().map_err(|error| error.to_string())?;
-            let again =
-                runner::risk_of(&mut executor, command, worker.geometry).map_err(|error| error.to_string())?;
-            (again, pointer)
-        };
-        // A key combination has no label to compare: the app it goes to must be the same.
-        let front_after = osd_inspect::macos::frontmost_app().map(|app| app.process_id);
-        // What could not be read was approved as unknown: a reading now (an app that built its
-        // accessibility tree meanwhile) does not undo that.
-        let is_same = found.0 == crate::risk::Risk::Unread || again.as_ref() == Some(&found);
-        if !is_same || front_after != front_before {
-            return Err(
-                "what this step would work changed while the person was asked, so it was not done".to_owned()
-            );
-        }
-        Ok(Some(pointer_after))
-    }
-}
-
-
-fn mac_pre_execute(
-    worker: &Worker<CgSink, MacHooks, ScreenCapturer>,
-    command: &Command,
-    turn: u64,
-    log: &mut CallLog,
-    capturer: &mut Option<ScreenCapturer>,
-) -> Option<Result<(), String>> {
-        if let Command::OpenAddress(address) = command {
-            if worker.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-                return Some(Err(batch::INTERRUPTED.to_owned()));
-            }
-            if worker.shared.has_person_typed.load(Ordering::SeqCst) {
-                return Some(Err(batch::PERSON_TYPED.to_owned()));
-            }
-            // Acting from here: keys pressed now stop it, and a stop left over from an earlier
-            // turn does not.
-            let _executing = ExecutingGuard::new(&worker.shared.is_executing);
-            worker.shared.cancel.store(false, Ordering::SeqCst);
-            let app = match runner::open_address(address, || worker.check_waiting(turn)) {
-                Ok(app) => app,
-                Err(error) => return Some(Err(error.to_string())),
-            };
-            // `wait` starts by clearing the stop flag, so a stop that came in just now is
-            // looked at first.
-            if let Err(reason) = worker.check_waiting(turn) {
-                return Some(Err(format!("{reason}; the web page was already opened")));
-            }
-            // The page then loads: the line ends once the screen rests, or after 5 s. The page
-            // is open whatever the wait finds, so an interruption says so, and anything else
-            // is told as a note, so the model does not open it a second time.
-            let settled =
-                worker.wait(&osd_command::WaitCondition::Still, OPEN_ADDRESS_WAIT, turn, log, capturer);
-            if let Err(reason) = &settled
-                && batch::is_interruption(reason)
-            {
-                return Some(Err(format!("{reason}; the web page was already opened")));
-            }
-            let rest = match settled {
-                Ok(()) => String::new(),
-                Err(reason) => format!(" The page may not have finished: {reason}."),
-            };
-            log.add_note(&format!(
-                "Opened the web page in the browser; the frontmost app is now {app}.{rest} Check a picture, or `inspect` it, before acting on it."
-            ));
-            return Some(Ok(()));
-        }
-        if let Command::Open(name) = command {
-            // Allowed even when a protected app is in front: it is the way out of one.
-            if worker.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-                return Some(Err(batch::INTERRUPTED.to_owned()));
-            }
-            if worker.shared.has_person_typed.load(Ordering::SeqCst) {
-                return Some(Err(batch::PERSON_TYPED.to_owned()));
-            }
-            let app = match runner::open_app(name) {
-                Ok(app) => app,
-                Err(error) => return Some(Err(error.to_string())),
-            };
-            log.add_note(&format!("Opened: the frontmost app is now {app}."));
-            return Some(Ok(()));
-        }
-        if let Err(error) = refuse_protected_app() { return Some(Err(error)); }
-        if let Command::Wait { condition, up_to_milliseconds } = command {
-            return Some(worker.wait(
-                condition,
-                Duration::from_millis(*up_to_milliseconds),
-                turn,
-                log,
-                capturer,
-            ));
-        }
-        if let Command::Window(action) = command {
-            if worker.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-                return Some(Err(batch::INTERRUPTED.to_owned()));
-            }
-            if worker.shared.has_person_typed.load(Ordering::SeqCst) {
-                return Some(Err(batch::PERSON_TYPED.to_owned()));
-            }
-            match runner::arrange_window(*action) {
-                Ok(note) => log.add_note(&note),
-                Err(error) => return Some(Err(error.to_string())),
-            };
-            return Some(Ok(()));
-        }
-        if let Command::Grid { name, grid } = command {
-            if let Err(error) = worker.grids.borrow_mut().set(name, *grid) {
-                return Some(Err(error.to_string()));
-            }
-            log.add_note(&grid_note(name, grid));
-            return Some(Ok(()));
-        }
-        if matches!(command, Command::Inspect) {
-            let text = match runner::inspect_text(worker.geometry) {
-                Ok(text) => text,
-                Err(error) => return Some(Err(error.to_string())),
-            };
-            log.add_note(&text);
-            return Some(Ok(()));
-        }
-        if matches!(command, Command::Read) {
-            // A failed read leaves no numbers behind that the model might take as current.
-            worker.refs.borrow_mut().1.clear();
-            let (reading, read_from) = match runner::reading(worker.geometry) {
-                Ok(result) => result,
-                Err(error) => return Some(Err(error.to_string())),
-            };
-            // First, so that no words of the page can stand before it.
-            let note = format!("\n{READING_NOTICE}\n{}", reading.text);
-            let kept = log.add_note(&note);
-            let reading_number = worker.readings_taken.get() + 1;
-            worker.readings_taken.set(reading_number);
-            log.mark_read(reading_number);
-            // Only numbers whose lines reached the model may be used; a long call can cut
-            // the reading short.
-            let seen: String = note.chars().take(kept).collect();
-            let mut refs = reading.refs;
-            refs.retain(|item| seen.contains(&format!("\n#{} ", item.number)));
-            *worker.refs.borrow_mut() = (read_from, refs);
-            worker.are_refs_pending.set(true);
-            return Some(Ok(()));
-        }
-        if let Command::Element { number, action } = command {
-            return Some(worker.act_on_element(
-                *number,
-                action,
-                turn,
-                log,
-                capturer,
-            ));
-        }
-
-    None
-}
-use crate::live_shared::worker_run;

@@ -30,6 +30,7 @@ osd-audio = { version = "0.1.0", path = "../osd-audio" }
 osd-capture = { version = "0.1.0", path = "../osd-capture" }
 osd-chess = { path = "../osd-chess" }
 osd-command = { path = "../osd-command" }
+osd-board = { path = "../osd-board" }
 osd-engine = { version = "0.1.0", path = "../osd-engine" }
 osd-input = { path = "../osd-input" }
 osd-inspect = { version = "0.1.0", path = "../osd-inspect" }
