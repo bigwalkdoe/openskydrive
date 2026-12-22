@@ -19,13 +19,10 @@ use ashpd::desktop::remote_desktop::{
     StartOptions,
 };
 use ashpd::zbus;
-use futures_util::StreamExt;
 use osd_command::Modifiers;
-use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 /// The folder the restore token is kept in, under the XDG state directory.
@@ -150,111 +147,39 @@ fn pick_pointer_stream(streams: &[(u32, Option<(i32, i32)>)]) -> Option<(u32, (u
         .max_by_key(|(_, (width, height))| u64::from(*width) * u64::from(*height))
 }
 
-/// xdg-desktop-portal enum values for the combined session: monitor source,
-/// embedded cursor, and a session that persists until explicitly revoked.
-const SOURCE_TYPE_MONITOR: u32 = 1;
-const CURSOR_MODE_EMBEDDED: u32 = 2;
-const PERSIST_MODE_EXPLICITLY_REVOKED: u32 = 2;
-
-/// ashpd 0.14.3 does not expose a handle token, and the portal only needs a
-/// valid object-path element, so generate a fresh unique one per request.
-fn handle_token() -> String {
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    format!("openskydrive{n}")
-}
-
-/// ashpd 0.14.3 keeps the session path private; its `Debug` output prints it.
-/// Replace this with an API accessor when ashpd provides one.
-fn session_path(session: &Session<RemoteDesktop>) -> Result<zbus::OwnedObjectPath, InputError> {
-    let debug = format!("{session:?}");
-    let inner = debug
-        .strip_prefix("Session(\"")
-        .and_then(|rest| rest.strip_suffix('"'))
-        .ok_or(InputError::EventCreation("could not read the portal session path"))?;
-    zbus::OwnedObjectPath::try_from(inner).map_err(|error| {
-        InputError::EventCreation(Box::leak(format!("invalid portal session path: {error}").into_boxed_str()))
-    })
-}
-
-/// Calls ScreenCast `SelectSources` on the RemoteDesktop session, so the session
-/// has a stream before it is started. The RemoteDesktop Start response then
-/// reports that stream, and absolute pointer moves use a stream from the session
-/// that receives them.
+/// Calls ScreenCast `SelectSources` on the RemoteDesktop session through ashpd,
+/// so the session has a stream before it is started. ashpd tracks the portal's
+/// request response (including one that arrives before the caller subscribes),
+/// which the raw proxy path did not.
 async fn select_sources_on_session(
     connection: &zbus::Connection,
-    session: &zbus::OwnedObjectPath,
-    token: &str,
-    restore_token: Option<&str>,
+    session: &Session<RemoteDesktop>,
 ) -> Result<(), InputError> {
-    let mut options: HashMap<String, zbus::Variant<'static>> = HashMap::new();
-    options.insert("handle_token".into(), zbus::Variant::new(token.to_string()));
-    // MONITOR, single source, embedded cursor, persist until explicitly revoked.
-    options.insert("types".into(), zbus::Variant::new(SOURCE_TYPE_MONITOR));
-    options.insert("multiple".into(), zbus::Variant::new(false));
-    options.insert("cursor_mode".into(), zbus::Variant::new(CURSOR_MODE_EMBEDDED));
-    options.insert("persist_mode".into(), zbus::Variant::new(PERSIST_MODE_EXPLICITLY_REVOKED));
-    if let Some(token) = restore_token {
-        options.insert("restore_token".into(), zbus::Variant::new(token.to_owned()));
-    }
-
-    let proxy = zbus::Proxy::new(
-        connection,
-        "org.freedesktop.portal.ScreenCast",
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Desktop",
-    )
-    .await
-    .map_err(|error| {
-        InputError::EventCreation(Box::leak(
-            format!("could not open the ScreenCast portal: {error}").into_boxed_str(),
-        ))
-    })?;
-    let reply = proxy.call_method("SelectSources", &(session.clone(), &options)).await.map_err(|error| {
-        InputError::EventCreation(Box::leak(
-            format!("could not select screen sources: {error}").into_boxed_str(),
-        ))
-    })?;
-    let request: zbus::OwnedObjectPath = reply.body().deserialize().map_err(|error| {
-        InputError::EventCreation(Box::leak(
-            format!("could not read the source request: {error}").into_boxed_str(),
-        ))
-    })?;
-
-    let request_proxy = zbus::Proxy::new(
-        connection,
-        "org.freedesktop.portal.Request",
-        request,
-        "org.freedesktop.portal.Desktop",
-    )
-    .await
-    .map_err(|error| {
-        InputError::EventCreation(Box::leak(
-            format!("could not open the portal request: {error}").into_boxed_str(),
-        ))
-    })?;
-    let response = request_proxy
-        .receive_signal("Response")
+    let screencast = ashpd::desktop::screencast::Screencast::with_connection(connection.clone())
         .await
         .map_err(|error| {
             InputError::EventCreation(Box::leak(
-                format!("could not wait for the source dialog: {error}").into_boxed_str(),
-            ))
-        })?
-        .next()
-        .await
-        .ok_or(InputError::EventCreation("the source dialog ended without a response"))?;
-    let (status, _results): (u32, HashMap<String, zbus::OwnedVariant>) =
-        response.body().deserialize().map_err(|error| {
-            InputError::EventCreation(Box::leak(
-                format!("could not read the source dialog response: {error}").into_boxed_str(),
+                format!("could not open the ScreenCast portal: {error}").into_boxed_str(),
             ))
         })?;
-    if status != 0 {
-        return Err(InputError::EventCreation(Box::leak(
-            format!("the person denied or closed the source selection ({status})").into_boxed_str(),
-        )));
-    }
+    let options = ashpd::desktop::screencast::SelectSourcesOptions::default()
+        .set_multiple(Some(false))
+        .set_sources(Some(ashpd::desktop::screencast::SourceType::MONITOR))
+        .set_cursor_mode(Some(ashpd::desktop::screencast::CursorMode::EMBEDDED));
+    screencast
+        .select_sources(session, options)
+        .await
+        .map_err(|error| {
+            InputError::EventCreation(Box::leak(
+                format!("could not select screen sources: {error}").into_boxed_str(),
+            ))
+        })?
+        .response()
+        .map_err(|error| {
+            InputError::EventCreation(Box::leak(
+                format!("the screen source selection failed: {error}").into_boxed_str(),
+            ))
+        })?;
     Ok(())
 }
 
@@ -310,33 +235,26 @@ impl LinuxEventSink {
         }
         let runtime = self.runtime.as_ref().expect("runtime is created in `new`");
         runtime.block_on(async {
-            let desktop = RemoteDesktop::new().await.map_err(|error| {
+            // One connection for the whole session: the portal binds a session to
+            // the sender that created it, so a ScreenCast call on another connection
+            // would not see the RemoteDesktop session and would reject it as invalid.
+            let connection = zbus::Connection::session().await.map_err(|error| {
+                InputError::EventCreation(Box::leak(
+                    format!("could not open the session bus: {error}").into_boxed_str(),
+                ))
+            })?;
+            let desktop = RemoteDesktop::with_connection(connection.clone()).await.map_err(|error| {
                 InputError::EventCreation(Box::leak(
                     format!("the portal could not be opened: {error}").into_boxed_str(),
                 ))
             })?;
-
             let session = desktop.create_session(Default::default()).await.map_err(|error| {
                 InputError::EventCreation(Box::leak(
                     format!("the portal refused the session: {error}").into_boxed_str(),
                 ))
             })?;
 
-            // One combined session: select the monitor on this RemoteDesktop session
-            // before starting it, so the stream Start reports belongs to the session
-            // that receives input. Absolute moves use that stream, not a stream from
-            // a separate capture session.
             let restore = load_restore_token();
-            let session_path = session_path(&session)?;
-            let connection = zbus::Connection::session().await.map_err(|error| {
-                InputError::EventCreation(Box::leak(
-                    format!("could not open the session bus: {error}").into_boxed_str(),
-                ))
-            })?;
-            let token = handle_token();
-            select_sources_on_session(&connection, &session_path, &token, restore.as_deref()).await?;
-            drop(connection);
-
             let mut options = SelectDevicesOptions::default()
                 .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
                 .set_persist_mode(Some(PersistMode::ExplicitlyRevoked));
@@ -354,6 +272,13 @@ impl LinuxEventSink {
                 ))
             })?;
 
+            // One combined session: select the monitor on this RemoteDesktop session
+            // before starting it, so the stream Start reports belongs to the session
+            // that receives input. Absolute moves use that stream, not a stream from
+            // a separate capture session. Devices are selected first: some portals
+            // reject a ScreenCast source selection on a session that is not set up
+            // for input yet.
+            select_sources_on_session(&connection, &session).await?;
             let selected = desktop.start(&session, None, StartOptions::default()).await.map_err(|error| {
                 InputError::EventCreation(Box::leak(
                     format!("the portal could not start: {error}").into_boxed_str(),
