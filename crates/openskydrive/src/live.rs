@@ -18,7 +18,7 @@ use crate::doctor::{MicrophoneAccess, microphone_access};
 use crate::gate;
 use crate::reply_setting;
 use crate::live_shared::{
-    CONFIRM_WAIT, Conductor, Ending, ExecutingGuard, Locator, Worker, HEALTHY_CONNECTION, MAX_PLAYBACK_WAIT, MAX_REFUSALS, SETTLE,
+    CONFIRM_WAIT, Capture, Conductor, Ending, ExecutingGuard, HiddenApp, Locator, Worker, HEALTHY_CONNECTION, MAX_PLAYBACK_WAIT, MAX_REFUSALS, SETTLE,
     SETTLE_POLL, Shared, Signal, WORDS_TIMEOUT, Work, cursor_target, print_line, release,
     exit_process, spawn_cursor_mood, spawn_network, spawn_screen_watch,
 };
@@ -31,7 +31,7 @@ use core_graphics::display::CGDisplay;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 use osd_capture::macos::ScreenCapturer;
-use osd_capture::{ChangeDetector, Frame, SettleRule, Settler};
+use osd_capture::{CaptureError, ChangeDetector, Frame, Region, SettleRule, Settler};
 use osd_command::{AimedAction, Command, MoveTarget, Point, parse_line};
 use osd_engine::locate::LocateClient;
 use osd_engine::protocol::SessionSettings;
@@ -810,6 +810,26 @@ impl crate::live_shared::SessionHooks for MacHooks {
     fn protected_frontmost_app() -> Option<String> {
         crate::live::protected_frontmost_app()
     }
+    fn frontmost_app_name() -> Option<String> {
+        osd_inspect::macos::frontmost_app().map(|app| app.name)
+    }
+    fn exit_if_display_changed<S: osd_input::EventSink>(
+        geometry: &PictureGeometry,
+        executor: &Arc<Mutex<osd_input::Executor<S>>>,
+    ) {
+        let bounds = CGDisplay::main().bounds();
+        let expected = geometry;
+        let is_same = (bounds.origin.x - expected.display_origin.x).abs() < 0.5
+            && (bounds.origin.y - expected.display_origin.y).abs() < 0.5
+            && (bounds.size.width - expected.width * expected.points_per_pixel).abs() < 1.0
+            && (bounds.size.height - expected.height * expected.points_per_pixel).abs() < 2.0;
+        if !is_same {
+            release(executor);
+            session_log::record("error", "the main display changed");
+            tracing::error!("the main display changed; start a new session");
+            exit_on_failure("the main display changed, and positions on it would no longer be right");
+        }
+    }
 }
 
 /// The name of the frontmost app when it is one that holds secrets.
@@ -1015,7 +1035,20 @@ pub(crate) struct ChessWatch {
     before: osd_chess::board_watch::BoardView,
 }
 
-impl Worker<CgSink, MacHooks> {
+/// The macOS ScreenCaptureKit capturer as the shared worker's capturer.
+impl Capture for ScreenCapturer {
+    fn new(max_width: u32, is_hidden: HiddenApp) -> Result<Self, CaptureError> {
+        ScreenCapturer::new(max_width, is_hidden)
+    }
+    fn capture(&self) -> Result<Frame, CaptureError> {
+        self.capture()
+    }
+    fn capture_region(&self, region: Region, shows_cursor: bool) -> Result<Frame, CaptureError> {
+        self.capture_region(region, shows_cursor)
+    }
+}
+
+impl Worker<CgSink, MacHooks, ScreenCapturer> {
     fn run(self, queue: mpsc::Receiver<Work>) {
         let mut capturer: Option<ScreenCapturer> = None;
         let mut detector = ChangeDetector::default();
@@ -1213,20 +1246,6 @@ impl Worker<CgSink, MacHooks> {
     /// Waits while the assistant is paused because of a sound. The pause ends when the sound
     /// turns out to be noise, or when the person's words make this batch stale. Returns how
     /// long it waited.
-    fn wait_while_held(&self, turn: u64) -> Duration {
-        let started = Instant::now();
-        while self.shared.is_held.load(Ordering::SeqCst)
-            // A key or button held down must not stay down for the length of a pause: the
-            // batch goes on until it has let go.
-            && !lock(&self.executor).is_holding()
-            && !self.is_stale(turn)
-            && !IS_SHUTTING_DOWN.load(Ordering::SeqCst)
-        {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        started.elapsed()
-    }
-
     /// Takes a fresh picture and asks the vision model where the described things are: one
     /// entry per target, `None` for one that is not visible. Runs after the protected-app
     /// check, so such a window is never sent.
@@ -1367,23 +1386,6 @@ impl Worker<CgSink, MacHooks> {
     }
 
     /// Takes an enlarged picture of `region`, under the same rule as [`Worker::capture`].
-    fn capture_zoom(&self, capturer: &Option<ScreenCapturer>, region: osd_capture::Region) -> Option<Frame> {
-        if self.shared.is_asleep.load(Ordering::SeqCst) || protected_frontmost_app().is_some() {
-            return None;
-        }
-        match capturer.as_ref()?.capture_region(region, true) {
-            Ok(frame) => Some(frame),
-            Err(error) => {
-                tracing::error!(%error, "could not take an enlarged picture");
-                None
-            }
-        }
-    }
-
-    fn is_stale(&self, turn: u64) -> bool {
-        turn != self.shared.turn()
-    }
-
     /// Runs a call to an added app's tool, after the person's click when it reads as risky
     /// or its app is set to ask first, and returns the report for the model.
     fn use_tool(&self, name: &str, arguments: &str, turn: u64) -> String {
@@ -1965,53 +1967,6 @@ impl Worker<CgSink, MacHooks> {
     /// turn was overtaken or no picture can be taken. Waiting for the screen, and not for a
     /// fixed time, gives a quick answer on a quiet screen and a finished picture after a
     /// transition.
-    fn settled_picture(&self, turn: u64, capturer: &mut Option<ScreenCapturer>) -> Option<Frame> {
-        let started = Instant::now();
-        let mut settler = Settler::new(SettleRule::default());
-        let mut latest: Option<Frame> = None;
-        loop {
-            if self.is_stale(turn) {
-                return None;
-            }
-            let Some(frame) = self.capture(capturer) else {
-                // One failed look must not cost the picture: an earlier one is better than none.
-                return latest;
-            };
-            if settler.observe(started.elapsed(), &frame.thumbnail) {
-                return Some(frame);
-            }
-            latest = Some(frame);
-            std::thread::sleep(SETTLE_POLL);
-        }
-    }
-
-    fn capture(&self, capturer: &mut Option<ScreenCapturer>) -> Option<Frame> {
-        if self.shared.is_asleep.load(Ordering::SeqCst) {
-            tracing::info!("no picture taken while asleep");
-            return None;
-        }
-        if let Some(app) = protected_frontmost_app() {
-            tracing::info!(app, "no picture taken while a protected app is frontmost");
-            return None;
-        }
-        self.exit_if_display_changed();
-        if capturer.is_none() {
-            match ScreenCapturer::new(self.picture_width, batch::is_hidden_from_pictures) {
-                Ok(created) => *capturer = Some(created),
-                Err(error) => tracing::error!(%error, "screen capture is unavailable"),
-            }
-        }
-        match capturer.as_ref()?.capture() {
-            Ok(frame) => Some(frame),
-            Err(error) => {
-                tracing::error!(%error, "could not take a picture");
-                // Start afresh next time, in case the capturer itself went bad.
-                *capturer = None;
-                None
-            }
-        }
-    }
-
     /// Asks the person to approve `command` with a click on the confirm chip when it would
     /// pay, buy, send, delete and the like. No answer, or a stop, is no. Never by voice: a
     /// spoken "yes" could come from the page or from the model's own speech.

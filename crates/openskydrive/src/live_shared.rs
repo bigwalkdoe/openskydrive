@@ -26,6 +26,7 @@ use osd_engine::reply_mode::SharedReplyMode;
 use osd_engine::task_desk::TaskDesk;
 use osd_engine::realtime::{RealtimeConfig, SessionEnd};
 use osd_engine::{EngineEvent, EngineInput};
+use osd_capture::{Frame, SettleRule, Settler};
 use osd_engine::locate::LocateClient;
 use osd_input::{EventSink, Executor, PictureGeometry};
 use osd_overlay::cursor::Signals as MoodSignals;
@@ -228,6 +229,111 @@ impl Drop for ExecutingGuard<'_> {
     }
 }
 
+/// Decides, from an app's bundle identifier, whether its windows are left out of pictures.
+pub(crate) type HiddenApp = fn(&str) -> bool;
+
+/// Takes pictures of the primary display. Implemented per platform because the
+/// capturer type differs (macOS ScreenCaptureKit vs Linux PipeWire/portal).
+///
+/// The capturer is created and used on the worker thread and never moved between
+/// threads, so it need not be `Send` (macOS's is not).
+pub(crate) trait Capture: 'static {
+    /// Prepares capture scaled to at most `max_width` pixels wide.
+    fn new(max_width: u32, is_hidden: HiddenApp) -> Result<Self, osd_capture::CaptureError>
+    where
+        Self: Sized;
+    /// Takes one picture of the full display.
+    fn capture(&self) -> Result<osd_capture::Frame, osd_capture::CaptureError>;
+    /// Takes one picture of `region` (in picture pixels), enlarged to a full picture.
+    /// `shows_cursor` is honoured where the platform can draw the pointer into a picture.
+    fn capture_region(
+        &self,
+        region: osd_capture::Region,
+        shows_cursor: bool,
+    ) -> Result<osd_capture::Frame, osd_capture::CaptureError>;
+}
+
+impl<S: EventSink + Send + 'static, H: SessionHooks, C: Capture> Worker<S, H, C> {
+    pub(crate) fn is_stale(&self, turn: u64) -> bool {
+        turn != self.shared.turn()
+    }
+
+    pub(crate) fn capture(&self, capturer: &mut Option<C>) -> Option<Frame> {
+        if self.shared.is_asleep.load(Ordering::SeqCst) {
+            tracing::info!("no picture taken while asleep");
+            return None;
+        }
+        if let Some(app) = H::protected_frontmost_app() {
+            tracing::info!(app, "no picture taken while a protected app is frontmost");
+            return None;
+        }
+        H::exit_if_display_changed(&self.geometry, &self.executor);
+        if capturer.is_none() {
+            match C::new(self.picture_width, batch::is_hidden_from_pictures) {
+                Ok(created) => *capturer = Some(created),
+                Err(error) => tracing::error!(%error, "screen capture is unavailable"),
+            }
+        }
+        match capturer.as_ref()?.capture() {
+            Ok(frame) => Some(frame),
+            Err(error) => {
+                tracing::error!(%error, "could not take a picture");
+                // Start afresh next time, in case the capturer itself went bad.
+                *capturer = None;
+                None
+            }
+        }
+    }
+
+    pub(crate) fn capture_zoom(&self, capturer: &Option<C>, region: osd_capture::Region) -> Option<Frame> {
+        if self.shared.is_asleep.load(Ordering::SeqCst) || H::protected_frontmost_app().is_some() {
+            return None;
+        }
+        match capturer.as_ref()?.capture_region(region, true) {
+            Ok(frame) => Some(frame),
+            Err(error) => {
+                tracing::error!(%error, "could not take an enlarged picture");
+                None
+            }
+        }
+    }
+
+    pub(crate) fn settled_picture(&self, turn: u64, capturer: &mut Option<C>) -> Option<Frame> {
+        let started = Instant::now();
+        let mut settler = Settler::new(SettleRule::default());
+        let mut latest: Option<Frame> = None;
+        loop {
+            if self.is_stale(turn) {
+                return None;
+            }
+            let Some(frame) = self.capture(capturer) else {
+                // One failed look must not cost the picture: an earlier one is better than none.
+                return latest;
+            };
+            if settler.observe(started.elapsed(), &frame.thumbnail) {
+                return Some(frame);
+            }
+            latest = Some(frame);
+            std::thread::sleep(SETTLE_POLL);
+        }
+    }
+
+    pub(crate) fn wait_while_held(&self, turn: u64) -> Duration {
+        let started = Instant::now();
+        while self.shared.is_held.load(Ordering::SeqCst)
+            // A key or button held down must not stay down for the length of a pause: the
+            // batch goes on until it has let go.
+            && !lock(&self.executor).is_holding()
+            && !self.is_stale(turn)
+            && !H::is_shutting_down().load(Ordering::SeqCst)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        started.elapsed()
+    }
+
+}
+
 /// Platform pieces the shared session code needs.
 pub(crate) trait SessionHooks {
     /// Whether the process is shutting down.
@@ -238,6 +344,10 @@ pub(crate) trait SessionHooks {
     fn refuse_protected_app() -> Result<(), String>;
     /// The frontmost app's name when it holds secrets; its windows must not be captured.
     fn protected_frontmost_app() -> Option<String> {
+        None
+    }
+    /// The frontmost app's name for the result, when the platform can tell it.
+    fn frontmost_app_name() -> Option<String> {
         None
     }
     /// Ends the session if the main display changed since it was set up.
@@ -264,7 +374,7 @@ pub(crate) struct Locator {
 }
 
 /// Executes commands and takes pictures, one thing at a time.
-pub(crate) struct Worker<S: EventSink + Send + 'static, H: SessionHooks> {
+pub(crate) struct Worker<S: EventSink + Send + 'static, H: SessionHooks, C: Capture> {
     pub locator: Option<Locator>,
     pub geometry: PictureGeometry,
     pub executor: Arc<Mutex<Executor<S>>>,
@@ -293,8 +403,8 @@ pub(crate) struct Worker<S: EventSink + Send + 'static, H: SessionHooks> {
     /// The last chess move whose reply was not seen in time, to look for it at the next call.
     #[cfg(target_os = "macos")]
     pub chess_watch: std::cell::RefCell<Option<ChessWatch>>,
-    // A function pointer, so the worker stays `Send` whatever the hooks hold.
-    pub _hooks: std::marker::PhantomData<fn() -> H>,
+    // Function pointers, so the worker stays `Send` whatever the hooks or capturer hold.
+    pub _hooks: std::marker::PhantomData<fn() -> (H, C)>,
 }
 
 /// How much the cursor's sound level must change before it is drawn again.
