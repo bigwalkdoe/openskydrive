@@ -91,6 +91,13 @@ the version and date.
   measuring its cost (#85).
 
 ### Fixed
+- **Escape twice and the menu's Stop now pause listening.** Before, they stopped what the
+  assistant was saying and doing, but the microphone and the screen kept going to the
+  model, so the next sentence started a new turn at once. Now nothing from the microphone
+  or the screen leaves the Mac, a running task stops, no task reminder reaches the model,
+  and the cursor hides until Escape twice or the menu's Resume Listening line is used
+  again. The menu's first line says whether it is listening or paused, and the menu-bar
+  icon turns hollow (◌) while paused. (#103)
 - **Audio:** a speaker that reports a rate of 0 no longer loses queued speech, the
   playback queue can no longer grow past its limit, and the audio clocks use exact integer
   math with no overflow (#53, #54, #66, #68, #76, thanks @GDemay).
@@ -112,6 +119,9 @@ the version and date.
 **The wake word says why it cannot hear:** with Dictation turned off, macOS refuses every recognition. The session now ends with a message saying to turn Dictation on (or, with `--talk-key`, carries on with the talk key only) instead of retrying silently, and a recogniser that keeps failing is retried less and less often, with the reason in the session log (#82).
 
 ### Security
+- **Prices written after the number ask too:** the confirm chip took "$4.99" and "£20" on a
+  button for buying, but not "0,99 €" or "12€", as most European shops write prices. A
+  currency sign right after a number, or one space after it, now counts as well. (#117)
 - **API keys stay out of the session log** when the service reports an error in the middle
   of a session (#51, thanks @GDemay).
 - **Protected apps,** such as password managers, are recognised whatever the letter case of
