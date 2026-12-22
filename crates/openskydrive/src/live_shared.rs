@@ -21,12 +21,12 @@ use osd_engine::reply_mode::{self, ReplyMode};
 #[cfg(target_os = "macos")]
 use osd_engine::task_desk::Nudge;
 use osd_audio::Playback;
-use osd_command::{Command, MoveTarget, Point};
+use osd_command::{AimedAction, Command, MoveTarget, Point};
 use osd_engine::reply_mode::SharedReplyMode;
 use osd_engine::task_desk::TaskDesk;
 use osd_engine::realtime::{RealtimeConfig, SessionEnd};
 use osd_engine::{EngineEvent, EngineInput};
-use osd_capture::{Frame, SettleRule, Settler};
+use osd_capture::{ChangeDetector, Frame, SettleRule, Settler};
 use osd_engine::locate::LocateClient;
 use osd_input::{EventSink, Executor, PictureGeometry};
 use osd_overlay::cursor::Signals as MoodSignals;
@@ -330,6 +330,218 @@ impl<S: EventSink + Send + 'static, H: SessionHooks, C: Capture> Worker<S, H, C>
             std::thread::sleep(Duration::from_millis(20));
         }
         started.elapsed()
+    }
+
+}
+
+impl<S: EventSink + Send + 'static, H: SessionHooks, C: Capture> Worker<S, H, C> {
+    pub(crate) fn locate(
+        &self,
+        targets: &[String],
+        turn: u64,
+        capturer: &mut Option<C>,
+    ) -> Result<Vec<Option<(u32, u32)>>, String> {
+        #[cfg(target_os = "macos")]
+        const UNAVAILABLE: &str = "finding things by description is not available in this session; do not use `find`, `click on`, `move on` or `drag on` again. Take positions from `inspect` boxes instead, and use `zoom` for small targets";
+        #[cfg(not(target_os = "macos"))]
+        const UNAVAILABLE: &str = "finding things by description is not available in this session; do not use `find`, `click on`, `move on` or `drag on` again. Take positions from the picture coordinates instead, and use `zoom` for small targets";
+        let locator = self.locator.as_ref().ok_or(UNAVAILABLE)?;
+        if locator.is_broken.load(Ordering::SeqCst) {
+            return Err(UNAVAILABLE.to_owned());
+        }
+        if targets.is_empty() || targets.len() > osd_engine::locate::MAX_TARGETS {
+            return Err(format!("name 1 to {} things, separated by `;`", osd_engine::locate::MAX_TARGETS));
+        }
+        let frame = self.capture(capturer).ok_or("could not take a picture")?;
+        // Taking the picture takes a moment; a person who spoke meanwhile does not want it sent.
+        if self.is_stale(turn) || H::is_shutting_down().load(Ordering::SeqCst) {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        let _looking = ExecutingGuard::new(&self.shared.is_looking);
+        // The request runs on its own thread so that an interruption is noticed at once
+        // instead of after the service answers.
+        let (sender, receiver) = mpsc::channel();
+        let (client, api_key) = (locator.client.clone(), locator.api_key.clone());
+        let (model, wanted) = (locator.model.clone(), targets.to_vec());
+        #[cfg(target_os = "macos")]
+        let meter = Arc::clone(&locator.meter);
+        std::thread::spawn(move || {
+            let on_usage = |usage: &osd_engine::cost::TextUsage| {
+                #[cfg(target_os = "macos")]
+                meter.add(&model, &osd_engine::cost::Usage::Text(*usage));
+                #[cfg(not(target_os = "macos"))]
+                let _ = usage;
+            };
+            let result =
+                client.locate(&api_key, &model, &frame.jpeg, frame.width, frame.height, &wanted, &on_usage);
+            // The receiver is gone when the lookup was abandoned.
+            let _ = sender.send(result);
+        });
+        let positions = loop {
+            if self.is_stale(turn) || H::is_shutting_down().load(Ordering::SeqCst) {
+                return Err(batch::INTERRUPTED.to_owned());
+            }
+            match receiver.recv_timeout(Duration::from_millis(50)) {
+                Ok(result) => break result,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("the lookup stopped unexpectedly".to_owned());
+                }
+            }
+        };
+        match positions {
+            Ok(positions) => {
+                locator.refusals.store(0, Ordering::SeqCst);
+                Ok(positions)
+            }
+            // One refused request can be about that picture alone; several in a row are not.
+            Err(error)
+                if error.is_permanent()
+                    || (error.is_refusal()
+                        && locator.refusals.fetch_add(1, Ordering::SeqCst) + 1 >= MAX_REFUSALS) =>
+            {
+                locator.is_broken.store(true, Ordering::SeqCst);
+                let reason = match &error {
+                    osd_engine::locate::LocateError::Refused(_, reason) => reason.as_str(),
+                    _ => "",
+                };
+                tracing::error!(%error, reason, "lookups are turned off for this session; check --locator-model");
+                Err(UNAVAILABLE.to_owned())
+            }
+            Err(error) => {
+                // Refusals count only in a row: any other outcome breaks the run.
+                if !error.is_refusal() {
+                    locator.refusals.store(0, Ordering::SeqCst);
+                }
+                Err(error.to_string())
+            }
+        }
+    }
+
+    pub(crate) fn aim(
+        &self,
+        action: AimedAction,
+        targets: &[String],
+        turn: u64,
+        log: &mut batch::CallLog,
+        capturer: &mut Option<C>,
+    ) -> Result<Command, String> {
+        if self.is_stale(turn) || H::is_shutting_down().load(Ordering::SeqCst) {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        // A lookup takes a second or two; nothing may stay held down for that long.
+        if lock(&self.executor).is_holding() {
+            return Err("release what is held before aiming at a description".to_owned());
+        }
+        if !log.is_untouched() {
+            // Earlier lines of this call may have changed the screen; look once it is still.
+            std::thread::sleep(SETTLE);
+        }
+        let started = Instant::now();
+        let pointer_before = lock(&self.executor).pointer_in_picture().map_err(|error| error.to_string())?;
+        let positions = self.locate(targets, turn, capturer)?;
+        // A sound during the lookup pauses the assistant like it does between lines.
+        let paused_for = self.wait_while_held(turn);
+        if self.is_stale(turn) || H::is_shutting_down().load(Ordering::SeqCst) {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        // A pause can last long enough for a dialog to come up where the target was. A blip of
+        // noise cannot, and must not cost a paid lookup.
+        if paused_for > batch::MAX_AIM_PAUSE {
+            return Err(batch::PAUSED_WHILE_AIMING.to_owned());
+        }
+        // The lookup, and a pause, took a moment. The positions belong to the picture the
+        // lookup was given, so they are dropped when the person has since moved the mouse or
+        // a protected app came up.
+        let pointer_after = lock(&self.executor).pointer_in_picture().map_err(|error| error.to_string())?;
+        if batch::has_pointer_drifted(Some(pointer_before), pointer_after) {
+            return Err(batch::MOUSE_MOVED.to_owned());
+        }
+        H::refuse_protected_app()?;
+        let found = batch::aimed_points(targets, &positions)?;
+        let note = osd_engine::locate::describe(targets, &positions);
+        // The log keeps counts only: descriptions name what is on the screen.
+        session_log::record(
+            "found",
+            &format!(
+                "{} of {} ({:.1} s)",
+                positions.iter().flatten().count(),
+                targets.len(),
+                started.elapsed().as_secs_f64()
+            ),
+        );
+        // The positions go back to the model too, so it can reuse them without a lookup.
+        log.add_note(&note);
+        action.at(&found).ok_or_else(|| "the wrong number of things was described".to_owned())
+    }
+
+    pub(crate) fn finish(
+        &self,
+        call_id: String,
+        turn: u64,
+        mut log: batch::CallLog,
+        capturer: &mut Option<C>,
+        detector: &mut ChangeDetector,
+        heading: Option<String>,
+    ) {
+        release(&self.executor);
+        let waited = Instant::now();
+        let mut picture = self.settled_picture(turn, capturer);
+        let waited = waited.elapsed();
+        // The person may have started speaking during the settle or the capture. Their words
+        // decide what happens next, so the model must not start replying over them.
+        let is_stale = self.is_stale(turn);
+        if is_stale {
+            log.fail(batch::INTERRUPTED);
+            picture = None;
+        }
+        // A click that changes nothing on screen has usually missed; the model is told, since
+        // it otherwise goes on as if the click had worked.
+        let is_unchanged = picture.as_ref().is_some_and(|frame| detector.shows_the_same(frame));
+        if is_unchanged && log.has_clicked_cleanly() {
+            log.set_screen_unchanged();
+            session_log::record("click", "the screen looks the same as before it");
+        }
+        let zoom = picture.as_ref().and(log.zoom()).and_then(|point| {
+            let region =
+                osd_capture::zoom_region(point.x, point.y, self.geometry.width, self.geometry.height);
+            let frame = self.capture_zoom(capturer, region)?;
+            log.set_zoom_note(batch::zoom_note(region));
+            Some(frame.jpeg)
+        });
+        let pointer = lock(&self.executor).pointer_in_picture().ok();
+        let frontmost = H::frontmost_app_name();
+        session_log::record("front app", frontmost.as_deref().unwrap_or("unknown"));
+        session_log::record(
+            "result",
+            &format!(
+                "{} picture {}",
+                log.summary(),
+                match picture {
+                    Some(_) => format!("sent after {:.2} s", waited.as_secs_f64()),
+                    None => "not sent".to_owned(),
+                }
+            ),
+        );
+        let mut report = log.report(pointer, picture.is_some(), frontmost.as_deref());
+        if let Some(heading) = heading {
+            report = format!("{heading}\n\n{report}");
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(card) = self.shared.task().card_for_result(self.shared.now()) {
+            report.push_str("\n\n");
+            report.push_str(&card);
+        }
+        self.shared.send(EngineInput::CallResult {
+            call_id,
+            report,
+            picture: picture.map(|frame| {
+                detector.remember(&frame);
+                frame.jpeg
+            }),
+            zoom,
+            should_reply: !is_stale,
+        });
     }
 
 }
