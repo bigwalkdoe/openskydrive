@@ -321,7 +321,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
 
     let (work, work_queue) = mpsc::channel();
     let worker = Worker {
-        geometry,
+        geometry: Mutex::new(geometry),
         executor: Arc::clone(&executor),
         overlay,
         shared: Arc::clone(&shared),
@@ -518,6 +518,9 @@ impl crate::live_shared::SessionHooks for LinuxHooks {
     fn refuse_protected_app() -> Result<(), String> {
         crate::live_linux::refuse_protected_app()
     }
+    fn preflight_aim() -> Result<(), String> {
+        Err("aimed actions are not available on Linux".to_owned())
+    }
 }
 
 /// Refuses a key chord that is risky by itself (sending, deleting and so on): Linux has
@@ -710,8 +713,8 @@ fn linux_pre_execute(
     // to be told the stream explicitly. The worker geometry is the picture the
     // capturer produces, so it maps 1:1.
     if let Some(capturer) = capturer.as_ref() {
-        let picture =
-            (worker.geometry.width.round().max(1.0) as u32, worker.geometry.height.round().max(1.0) as u32);
+        let geometry = worker.geometry();
+        let picture = (geometry.width.round().max(1.0) as u32, geometry.height.round().max(1.0) as u32);
         remember_pointer_space(capturer, picture);
     }
     if matches!(command, Command::Open(_) | Command::OpenAddress(_) | Command::Window(_) | Command::Inspect) {

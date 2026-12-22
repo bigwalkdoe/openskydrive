@@ -28,7 +28,7 @@ use osd_engine::reply_mode::{self, ReplyMode};
 use osd_engine::task_desk::Nudge;
 use osd_engine::task_desk::TaskDesk;
 use osd_engine::{EngineEvent, EngineInput};
-use osd_input::{EventSink, Executor, PictureGeometry};
+use osd_input::{EventSink, Executor, PictureGeometry, ScreenPoint};
 use osd_overlay::cursor::Signals as MoodSignals;
 use osd_overlay::{Mood, OverlayHandle};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -258,6 +258,11 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
         turn != self.shared.turn()
     }
 
+    /// The current picture geometry. It is replaced from the first captured frame.
+    pub(crate) fn geometry(&self) -> PictureGeometry {
+        *self.geometry.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub(crate) fn capture(&self, capturer: &mut Option<C>) -> Option<Frame> {
         if self.shared.is_asleep.load(Ordering::SeqCst) {
             tracing::info!("no picture taken while asleep");
@@ -267,7 +272,7 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
             tracing::info!(app, "no picture taken while a protected app is frontmost");
             return None;
         }
-        H::exit_if_display_changed(&self.geometry, &self.executor);
+        H::exit_if_display_changed(&self.geometry(), &self.executor);
         if capturer.is_none() {
             match C::new(self.picture_width, batch::is_hidden_from_pictures) {
                 Ok(created) => *capturer = Some(created),
@@ -275,7 +280,19 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
             }
         }
         match capturer.as_ref()?.capture() {
-            Ok(frame) => Some(frame),
+            Ok(frame) => {
+                // The first frame reports the real display aspect ratio; use it for
+                // every later coordinate mapping instead of the initial 16:9 guess.
+                let geometry = PictureGeometry {
+                    display_origin: ScreenPoint { x: 0.0, y: 0.0 },
+                    points_per_pixel: 1.0,
+                    width: f64::from(frame.width),
+                    height: f64::from(frame.height),
+                };
+                *self.geometry.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = geometry;
+                lock(&self.executor).set_geometry(geometry);
+                Some(frame)
+            }
             Err(error) => {
                 tracing::error!(%error, "could not take a picture");
                 // Start afresh next time, in case the capturer itself went bad.
@@ -432,6 +449,9 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
         if lock(&self.executor).is_holding() {
             return Err("release what is held before aiming at a description".to_owned());
         }
+        // Refuse before the lookup when this platform cannot aim safely; macOS
+        // checks the protected app here and again after the lookup.
+        H::preflight_aim()?;
         if !log.is_untouched() {
             // Earlier lines of this call may have changed the screen; look once it is still.
             std::thread::sleep(SETTLE);
@@ -502,8 +522,8 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
             session_log::record("click", "the screen looks the same as before it");
         }
         let zoom = picture.as_ref().and(log.zoom()).and_then(|point| {
-            let region =
-                osd_capture::zoom_region(point.x, point.y, self.geometry.width, self.geometry.height);
+            let geometry = self.geometry();
+            let region = osd_capture::zoom_region(point.x, point.y, geometry.width, geometry.height);
             let frame = self.capture_zoom(capturer, region)?;
             log.set_zoom_note(batch::zoom_note(region));
             Some(frame.jpeg)
@@ -590,7 +610,7 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
         {
             // The frontmost app was checked already; this covers a protected window that is
             // visible behind or beside it.
-            runner::touched_places(&mut executor, command, self.geometry)
+            runner::touched_places(&mut executor, command, self.geometry())
                 .and_then(|places| runner::refuse_protected_window(&places))
                 .map_err(|error| error.to_string())?;
         }
@@ -691,6 +711,10 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
             for chord in chords {
                 if !std::mem::take(&mut is_first) {
                     self.wait_while_held(turn);
+                    // macOS rechecks the frontmost app between keys. Linux confirms
+                    // each key through act(), and its protected-app guard is not
+                    // per-key: refusing it here aborted a row after the first press.
+                    #[cfg(target_os = "macos")]
                     H::refuse_protected_app()?;
                 }
                 self.act(&Command::Press(*chord), turn, log, osd_input::KEY_GAP)?;
@@ -837,6 +861,13 @@ pub(crate) trait SessionHooks {
     fn exit_on_failure(reason: &str) -> !;
     /// Refuses a risky action when a protected app is frontmost (or unknown on Linux).
     fn refuse_protected_app() -> Result<(), String>;
+    /// Refuses aimed work before a lookup when the platform cannot do it safely.
+    /// The default applies the protected-app guard; Linux overrides it because it
+    /// offers no aimed commands at all.
+    fn preflight_aim() -> Result<(), String> {
+        Self::refuse_protected_app()
+    }
+
     /// The frontmost app's name when it holds secrets; its windows must not be captured.
     fn protected_frontmost_app() -> Option<String> {
         None
@@ -888,7 +919,9 @@ pub(crate) type PreExecute<S, H, C> =
 /// Executes commands and takes pictures, one thing at a time.
 pub(crate) struct Worker<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> {
     pub locator: Option<Locator>,
-    pub geometry: PictureGeometry,
+    /// The picture geometry, updated from the first frame so a non-16:9 screen
+    /// does not leave coordinates mapped with the wrong height.
+    pub geometry: Mutex<PictureGeometry>,
     pub executor: Arc<Mutex<Executor<S>>>,
     pub overlay: OverlayHandle,
     pub shared: Arc<Shared>,

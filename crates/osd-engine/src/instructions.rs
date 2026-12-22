@@ -85,6 +85,12 @@ pub fn build(width: u32, height: u32, can_find: bool) -> String {
     build_for(width, height, can_find, cfg!(target_os = "linux"))
 }
 
+/// Builds instructions for an explicit target, so tests can check either OS on one host.
+#[cfg(test)]
+fn build_target(width: u32, height: u32, can_find: bool, is_linux: bool) -> String {
+    build_for(width, height, can_find, is_linux)
+}
+
 /// Builds the instructions for one target. `is_linux` decides which commands are offered:
 /// Linux does not implement `open` (either form), `window`, `find` or `inspect`, so they are
 /// left out of the instructions there; macOS keeps the full set. Keeping the choice in a
@@ -95,7 +101,7 @@ fn build_for(width: u32, height: u32, can_find: bool, is_linux: bool) -> String 
     } else {
         "Use it before clicking a small target (a toolbar icon, a tab, a checkbox, a window button) or to read small text."
     };
-    let on = if can_find {
+    let on = if can_find && !is_linux {
         "\n- `click on DESCRIPTION` finds the thing you describe and clicks its middle, exactly: `click on the search field of the page`, `click double on the file named report.pdf`, `click right on the Trash icon`. `move on DESCRIPTION` moves the pointer there. `drag on FIRST; SECOND` drags from one thing to another: `drag on the white pawn on e2; the e4 square`. Describe one visible thing so that it cannot be confused with another. The lines after it run in the same call."
     } else {
         ""
@@ -109,15 +115,9 @@ fn build_for(width: u32, height: u32, can_find: bool, is_linux: bool) -> String 
     };
     // Linux offers neither `find` nor `inspect`, so its aiming text mentions neither.
     let aiming = if is_linux {
-        if can_find {
-            "- Aim with `click on DESCRIPTION`, `move on DESCRIPTION` or `drag on FIRST; SECOND`. They are exact, so do not send `zoom` first just to get a position.
-- Do a whole step in one call. To fill in a field: `click on` the field, then `text`, then `press return`, all in the same call. If the thing is not found the call stops there and nothing is typed, so this is safe. A line that aims by description cannot come directly after a `text` line: put a `press` or `sleep` line between them, or start a new call.
-- Use numbers only when they come from a `read` (`at X,Y`) or an earlier result, never from your own estimate. After typing at a position given as numbers, check the new picture for your text before you `press return`.
-- If the result says something was not found, look at the picture and describe it differently. Do not fall back to a guessed position."
-        } else {
-            "- Take every position from a `read` (`at X,Y`).
+        // Linux has no aimed commands: refused before the lookup, so not offered.
+        "- Take every position from a `read` (`at X,Y`).
 - After typing, look at the new picture to see the text in the field before you `press return`. If the text is not there, the click missed: aim again, do not repeat the same position."
-        }
     } else if can_find {
         "- Aim with `click on DESCRIPTION`, `move on DESCRIPTION` or `drag on FIRST; SECOND`. They are exact, so do not send `inspect`, `find` or `zoom` first just to get a position.
 - Do a whole step in one call. To fill in a field: `click on` the field, then `text`, then `press return`, all in the same call. If the thing is not found the call stops there and nothing is typed, so this is safe. A line that aims by description cannot come directly after a `text` line: put a `press` or `sleep` line between them, or start a new call.
@@ -127,14 +127,8 @@ fn build_for(width: u32, height: u32, can_find: bool, is_linux: bool) -> String 
         "- Take every position from a `read` (`at X,Y`) or an `inspect` box (use the middle of the box).
 - After typing, look at the new picture to see the text in the field before you `press return`. If the text is not there, the click missed: aim again, do not repeat the same position."
     };
-    let example = if can_find && is_linux {
-        "
-Search on a web page, in one call:
-click on the search field of the page
-text mechanical keyboards
-press return
-sleep 1500
-click on the first result's title"
+    let example = if is_linux {
+        ""
     } else if can_find {
         "
 Search on a web page, in one call:
@@ -313,10 +307,10 @@ mod tests {
 
     #[test]
     fn finding_by_description_is_explained_only_when_it_is_available() {
-        let with = build(1280, 830, true);
+        let with = build_target(1280, 830, true, false);
         assert!(with.contains("`find DESCRIPTION`") && with.contains("`click on DESCRIPTION`"));
         assert!(with.contains("all in the same call"));
-        let without = build(1280, 830, false);
+        let without = build_target(1280, 830, false, false);
         assert!(!without.contains("`find") && !without.contains("click on") && !without.contains("drag on"));
         assert!(without.contains("before you `press return`"));
         for text in [with, without] {
@@ -340,7 +334,7 @@ mod tests {
     #[test]
     fn every_window_form_in_the_instructions_parses() {
         use osd_command::{Command, WindowAction};
-        let text = build(1280, 830, true);
+        let text = build_target(1280, 830, true, false);
         let forms = [
             ("window left", WindowAction::Left),
             ("window right", WindowAction::Right),
@@ -352,6 +346,16 @@ mod tests {
             assert!(text.contains(&format!("`{line}`")), "{line} is not named");
             assert_eq!(parse_line(line), Ok(Command::Window(action)), "{line}");
         }
+    }
+
+    #[test]
+    fn linux_instructions_omit_aimed_and_window_commands() {
+        let text = build_target(1280, 830, true, true);
+        assert!(!text.contains("`click on DESCRIPTION`"), "Linux offers aimed clicks");
+        assert!(!text.contains("`drag on FIRST; SECOND`"), "Linux offers aimed drags");
+        assert!(!text.contains("`window left`"), "Linux offers window commands");
+        assert!(!text.contains("`find DESCRIPTION`"), "Linux offers find");
+        assert!(text.contains("# Linux notes"));
     }
 
     #[test]
@@ -515,7 +519,7 @@ mod tests {
     #[test]
     fn every_example_line_parses() {
         for can_find in [false, true] {
-            let text = build(1280, 830, can_find);
+            let text = build_target(1280, 830, can_find, false);
             let examples = text.split("# Examples").nth(1).expect("examples section");
             let lines: Vec<&str> =
                 examples.lines().filter(|line| !line.trim().is_empty() && !line.ends_with(':')).collect();
