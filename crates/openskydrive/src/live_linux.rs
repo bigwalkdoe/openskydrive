@@ -1206,12 +1206,17 @@ impl Worker {
         }
         let question = toolbox.borrow().question(name, &arguments);
         if let Some(question) = question {
-            // Linux has no confirm chip: a call that needs the person's approval cannot be
-            // asked about here, so fail closed instead of acting without their consent.
-            session_log::record("confirm", &format!("no confirmation UI for {name}: {question}"));
-            return crate::toolbox::failure(
-                "the person must confirm this call, but this platform has no confirmation chip; ask them instead",
-            );
+            session_log::record("confirm", &format!("asked about {name}"));
+            let is_allowed = self.overlay.ask(&question, CONFIRM_WAIT, &should_stop);
+            session_log::record("confirm", if is_allowed { "allowed" } else { "not allowed" });
+            if should_stop() {
+                return batch::INTERRUPTED.to_owned();
+            }
+            if !is_allowed {
+                return crate::toolbox::failure(
+                    "the person did not allow this call; do not try it another way, ask them instead",
+                );
+            }
         }
         // After the answer, the person may have started speaking.
         self.wait_while_held(turn);
