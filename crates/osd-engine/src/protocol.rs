@@ -2,9 +2,56 @@
 
 use crate::SAMPLE_RATE;
 use crate::instructions::TOOL_NAME;
+use crate::reply_mode::ReplyMode;
+use crate::task_desk::{FINISH_TOOL, PLAN_TOOL, STEP_TOOL};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
+
+/// The tokens one reply used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usage {
+    /// Tokens read: instructions, conversation and pictures.
+    pub input: u64,
+    /// Tokens written.
+    pub output: u64,
+    /// How `input` and `output` split by kind, for pricing. Each input count includes its
+    /// cached part; all are 0 when the service gave no details.
+    pub details: UsageDetails,
+}
+
+/// The tokens of one reply by kind, as `response.done` reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UsageDetails {
+    /// Text tokens read.
+    pub text_in: u64,
+    /// Of `text_in`, the tokens read from the cache.
+    pub cached_text_in: u64,
+    /// Audio tokens heard.
+    pub audio_in: u64,
+    /// Of `audio_in`, the tokens read from the cache.
+    pub cached_audio_in: u64,
+    /// Picture tokens seen.
+    pub image_in: u64,
+    /// Of `image_in`, the tokens read from the cache.
+    pub cached_image_in: u64,
+    /// Text tokens written.
+    pub text_out: u64,
+    /// Audio tokens spoken.
+    pub audio_out: u64,
+}
+
+/// The tokens the transcription of one piece of speech used. It runs on its own model, so it
+/// is priced apart from the replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TranscriptionUsage {
+    /// Audio tokens heard.
+    pub audio_in: u64,
+    /// Text tokens read.
+    pub text_in: u64,
+    /// Text tokens written.
+    pub text_out: u64,
+}
 
 /// Settings for a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,20 +60,103 @@ pub struct SessionSettings {
     pub instructions: String,
     /// The voice the model speaks with.
     pub voice: String,
+    /// The model answers in text instead of speech: for evaluations, never for a session.
+    pub is_text_only: bool,
+    /// Tools besides `act`, from apps the person added; empty unless they chose some.
+    pub tools: Vec<ToolSpec>,
+}
+
+/// A tool besides `act`, offered to the model by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSpec {
+    /// The name the model calls it by.
+    pub name: String,
+    /// What it does.
+    pub description: String,
+    /// The JSON schema of its arguments.
+    pub parameters: Value,
 }
 
 /// How sure speech detection must be before it reports speech, from 0 to 1.
 const SPEECH_THRESHOLD: f64 = 0.65;
 
-/// Configures the session: audio formats, turn detection and the one tool.
+/// Most tokens one reply may write, tool calls and speech audio included. It only stops a
+/// reply that rambles on; it must never cut a tool call short. The longest `act` batch in
+/// the session logs is 265 characters (about 80 tokens), and the largest call the tools
+/// allow, a `plan` of 20 steps of 160 characters, is about 900 tokens. Spoken audio costs
+/// tens of tokens a second, and the longest spoken reply logged is about 20 seconds. 2048
+/// leaves room for the largest plan with a spoken sentence, or for a few thousand characters
+/// typed in one batch, while a reply that talks for more than a minute or so is stopped.
+/// The service accepts 1 to 4096.
+pub const MAX_OUTPUT_TOKENS: u32 = 2048;
+
+/// Configures the session: audio formats, turn detection, the `act` tool and the task
+/// functions.
 pub fn session_update(settings: &SessionSettings) -> Value {
     let format = json!({ "type": "audio/pcm", "rate": SAMPLE_RATE });
+    let mut tools = vec![
+        json!({
+                "type": "function",
+                "name": TOOL_NAME,
+                "description": "Use the mouse and keyboard and draw on the user's screen. \
+                    One command per line; lines run in order as they arrive.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "commands": { "type": "string", "description": "Command lines separated by newlines." },
+                    },
+                    "required": ["commands"],
+                    "additionalProperties": false,
+                },}),
+        task_tool(
+            PLAN_TOOL,
+            "Start a task of more than one step: the goal and the steps in order. Replaces any \
+                    task already running. For a task that repeats, give `until`, and optionally \
+                    `every_seconds` and `rounds`.",
+            json!({
+                "goal": { "type": "string", "description": "What the person asked for, in a few words." },
+                "steps": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "maxItems": crate::task::MAX_STEPS,
+                    "description": "Short steps, in order.",
+                },
+                "until": { "type": "string", "description": "For a repeating task: the condition that ends it." },
+                "every_seconds": { "type": "integer", "minimum": 1, "description": "For a repeating task: the wait between rounds." },
+                "rounds": { "type": "integer", "minimum": 1, "description": "For a repeating task: the most rounds." },
+            }),
+            &["goal", "steps"],
+        ),
+        task_tool(
+            STEP_TOOL,
+            "Record how a step of the task went, after checking the result.",
+            json!({
+                "number": { "type": "integer", "minimum": 1, "description": "The step's number, from 1." },
+                "state": { "type": "string", "enum": ["doing", "done", "failed", "skipped"] },
+                "note": { "type": "string", "description": "Optional: what was found or what went wrong, briefly." },
+            }),
+            &["number", "state"],
+        ),
+        task_tool(
+            FINISH_TOOL,
+            "End the task once its goal is reached, or when it cannot be reached.",
+            json!({
+                "summary": { "type": "string", "description": "The result, in a few words." },
+            }),
+            &["summary"],
+        ),
+    ];
+    tools.extend(settings.tools.iter().map(|tool| {
+        json!({ "type": "function", "name": tool.name, "description": tool.description, "parameters": tool.parameters })
+    }));
     json!({
         "type": "session.update",
         "session": {
             "type": "realtime",
             "instructions": settings.instructions,
-            "output_modalities": ["audio"],
+            "output_modalities": [if settings.is_text_only { "text" } else { "audio" }],
+            "max_output_tokens": MAX_OUTPUT_TOKENS,
             "audio": {
                 "input": {
                     "format": format,
@@ -47,22 +177,24 @@ pub fn session_update(settings: &SessionSettings) -> Value {
                 },
                 "output": { "format": format, "voice": settings.voice },
             },
-            "tools": [{
-                "type": "function",
-                "name": TOOL_NAME,
-                "description": "Use the mouse and keyboard and draw on the user's screen. \
-                    One command per line; lines run in order as they arrive.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "commands": { "type": "string", "description": "Command lines separated by newlines." },
-                    },
-                    "required": ["commands"],
-                    "additionalProperties": false,
-                },
-            }],
+            "tools": tools,
             "tool_choice": "auto",
             "parallel_tool_calls": false,
+        },
+    })
+}
+
+/// The definition of one task function.
+fn task_tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "function",
+        "name": name,
+        "description": description,
+        "parameters": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
         },
     })
 }
@@ -125,9 +257,10 @@ pub fn delete_item(item_id: &str) -> Value {
     json!({ "type": "conversation.item.delete", "item_id": item_id })
 }
 
-/// Asks the model to reply.
-pub fn response_create() -> Value {
-    json!({ "type": "response.create" })
+/// Asks the model to reply, spoken or written as `mode` says. The service cannot do both in
+/// one reply; a spoken reply still comes with its text.
+pub fn response_create(mode: ReplyMode) -> Value {
+    json!({ "type": "response.create", "response": { "output_modalities": [mode.modality()] } })
 }
 
 /// Stops the reply in progress.
@@ -155,6 +288,8 @@ pub enum ServerEvent {
         item_id: String,
         /// The words.
         text: String,
+        /// The tokens the transcription used, when the service counted them in tokens.
+        usage: Option<TranscriptionUsage>,
     },
     /// A reply started.
     ResponseCreated,
@@ -187,6 +322,8 @@ pub enum ServerEvent {
     ResponseDone {
         /// `completed`, `cancelled`, `failed` or `incomplete`.
         status: String,
+        /// The tokens the reply used, when the service said.
+        usage: Option<Usage>,
     },
     /// The service reported an error.
     Error {
@@ -202,7 +339,9 @@ pub enum ServerEvent {
 /// Reads one message from the service. Returns `None` when it is not valid JSON.
 pub fn parse_server_event(text: &str) -> Option<ServerEvent> {
     let value: Value = serde_json::from_str(text).ok()?;
-    let string = |pointer: &str| value.pointer(pointer).and_then(Value::as_str).map(str::to_owned);
+    let str_at = |pointer: &str| value.pointer(pointer).and_then(Value::as_str);
+    let string = |pointer: &str| str_at(pointer).map(str::to_owned);
+    let count = |pointer: &str| value.pointer(pointer).and_then(Value::as_u64).unwrap_or(0);
     let event = match value.get("type").and_then(Value::as_str)? {
         "session.created" => ServerEvent::SessionCreated,
         "session.updated" => ServerEvent::SessionUpdated,
@@ -213,16 +352,23 @@ pub fn parse_server_event(text: &str) -> Option<ServerEvent> {
         "conversation.item.input_audio_transcription.completed" => ServerEvent::InputTranscript {
             item_id: string("/item_id").unwrap_or_default(),
             text: string("/transcript").unwrap_or_default(),
+            // A usage given in seconds instead of tokens is left out.
+            usage: (str_at("/usage/type") == Some("tokens")).then(|| TranscriptionUsage {
+                audio_in: count("/usage/input_token_details/audio_tokens"),
+                text_in: count("/usage/input_token_details/text_tokens"),
+                text_out: count("/usage/output_tokens"),
+            }),
         },
         "response.created" => ServerEvent::ResponseCreated,
-        "response.output_audio.delta" => match string("/delta").and_then(|delta| decode_audio(&delta)) {
+        "response.output_audio.delta" => match str_at("/delta").and_then(decode_audio) {
             Some(samples) => ServerEvent::AudioDelta(samples),
             None => ServerEvent::Other,
         },
-        "response.output_audio_transcript.delta" => {
+        // A text-only session (evaluations) sends its words as text, not as speech.
+        "response.output_audio_transcript.delta" | "response.output_text.delta" => {
             ServerEvent::TranscriptDelta(string("/delta").unwrap_or_default())
         }
-        "response.output_item.added" if string("/item/type").as_deref() == Some("function_call") => {
+        "response.output_item.added" if str_at("/item/type") == Some("function_call") => {
             match (string("/item/id"), string("/item/call_id")) {
                 (Some(item_id), Some(call_id)) => ServerEvent::CallStarted {
                     item_id,
@@ -242,6 +388,32 @@ pub fn parse_server_event(text: &str) -> Option<ServerEvent> {
         },
         "response.done" => ServerEvent::ResponseDone {
             status: string("/response/status").unwrap_or_else(|| "unknown".to_owned()),
+            usage: match (
+                value.pointer("/response/usage/input_tokens").and_then(Value::as_u64),
+                value.pointer("/response/usage/output_tokens").and_then(Value::as_u64),
+            ) {
+                (Some(input), Some(output)) => Some(Usage {
+                    input,
+                    output,
+                    details: UsageDetails {
+                        text_in: count("/response/usage/input_token_details/text_tokens"),
+                        cached_text_in: count(
+                            "/response/usage/input_token_details/cached_tokens_details/text_tokens",
+                        ),
+                        audio_in: count("/response/usage/input_token_details/audio_tokens"),
+                        cached_audio_in: count(
+                            "/response/usage/input_token_details/cached_tokens_details/audio_tokens",
+                        ),
+                        image_in: count("/response/usage/input_token_details/image_tokens"),
+                        cached_image_in: count(
+                            "/response/usage/input_token_details/cached_tokens_details/image_tokens",
+                        ),
+                        text_out: count("/response/usage/output_token_details/text_tokens"),
+                        audio_out: count("/response/usage/output_token_details/audio_tokens"),
+                    },
+                }),
+                _ => None,
+            },
         },
         "error" => ServerEvent::Error {
             code: string("/error/code"),
@@ -277,7 +449,12 @@ mod tests {
 
     #[test]
     fn session_update_filters_noise_before_speech_detection() {
-        let settings = SessionSettings { instructions: "x".to_owned(), voice: "marin".to_owned() };
+        let settings = SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            tools: Vec::new(),
+            is_text_only: false,
+        };
         let input = &session_update(&settings)["session"]["audio"]["input"];
         assert_eq!(input["noise_reduction"]["type"], "far_field");
         let threshold = input["turn_detection"]["threshold"].as_f64().unwrap_or_default();
@@ -286,12 +463,40 @@ mod tests {
 
     #[test]
     fn session_update_declares_the_tool_and_formats() {
-        let settings = SessionSettings { instructions: "hi".to_owned(), voice: "marin".to_owned() };
+        let settings = SessionSettings {
+            instructions: "hi".to_owned(),
+            voice: "marin".to_owned(),
+            tools: Vec::new(),
+            is_text_only: false,
+        };
         let event = session_update(&settings);
         assert_eq!(event["session"]["type"], "realtime");
         assert_eq!(event["session"]["tools"][0]["name"], TOOL_NAME);
         assert_eq!(event["session"]["audio"]["input"]["format"]["rate"], 24_000);
         assert_eq!(event["session"]["audio"]["output"]["voice"], "marin");
+    }
+
+    #[test]
+    fn session_update_lists_act_and_the_three_task_functions_with_closed_parameters() {
+        let settings = SessionSettings {
+            instructions: "hi".to_owned(),
+            voice: "marin".to_owned(),
+            tools: Vec::new(),
+            is_text_only: false,
+        };
+        let event = session_update(&settings);
+        let tools = event["session"]["tools"].as_array().expect("tools");
+        let names: Vec<&str> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert_eq!(names, vec!["act", "plan", "step", "finish"]);
+        for tool in tools {
+            assert_eq!(tool["type"], "function");
+            assert_eq!(tool["parameters"]["additionalProperties"], false, "{}", tool["name"]);
+            let properties = tool["parameters"]["properties"].as_object().expect("properties");
+            for required in tool["parameters"]["required"].as_array().expect("required") {
+                let name = required.as_str().expect("a name");
+                assert!(properties.contains_key(name), "{} requires unknown field {name}", tool["name"]);
+            }
+        }
     }
 
     #[test]
@@ -342,7 +547,135 @@ mod tests {
         let done = r#"{"type":"response.done","response":{"status":"cancelled"}}"#;
         assert_eq!(
             parse_server_event(done),
-            Some(ServerEvent::ResponseDone { status: "cancelled".to_owned() })
+            Some(ServerEvent::ResponseDone { status: "cancelled".to_owned(), usage: None })
         );
+    }
+
+    #[test]
+    fn non_function_output_items_and_missing_audio_deltas_are_other() {
+        let item = r#"{"type":"response.output_item.added","item":{"type":"message","id":"i1"}}"#;
+        assert_eq!(parse_server_event(item), Some(ServerEvent::Other));
+        let delta = r#"{"type":"response.output_audio.delta","delta":null}"#;
+        assert_eq!(parse_server_event(delta), Some(ServerEvent::Other));
+    }
+
+    #[test]
+    fn added_tools_follow_act_in_the_tool_list() {
+        let tool = ToolSpec {
+            name: "playwright__browser_navigate".to_owned(),
+            description: "Opens a page".to_owned(),
+            parameters: json!({"type": "object", "properties": {"url": {"type": "string"}}}),
+        };
+        let settings = SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            tools: vec![tool],
+            is_text_only: false,
+        };
+        let event = session_update(&settings);
+        let tools = event["session"]["tools"].as_array().expect("a tool list");
+        assert_eq!(tools.len(), 5, "act, the three task tools, then the added one");
+        assert_eq!(tools[0]["name"], TOOL_NAME);
+        assert_eq!(tools[4]["name"], "playwright__browser_navigate");
+        assert_eq!(tools[4]["parameters"]["properties"]["url"]["type"], "string");
+    }
+
+    #[test]
+    fn a_text_only_session_asks_for_text() {
+        let settings = SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            tools: Vec::new(),
+            is_text_only: true,
+        };
+        assert_eq!(session_update(&settings)["session"]["output_modalities"], serde_json::json!(["text"]));
+        let spoken = SessionSettings { is_text_only: false, ..settings };
+        assert_eq!(session_update(&spoken)["session"]["output_modalities"], serde_json::json!(["audio"]));
+    }
+
+    #[test]
+    fn each_reply_asks_for_its_own_modality() {
+        assert_eq!(
+            response_create(ReplyMode::Voice),
+            json!({ "type": "response.create", "response": { "output_modalities": ["audio"] } })
+        );
+        assert_eq!(
+            response_create(ReplyMode::Text),
+            json!({ "type": "response.create", "response": { "output_modalities": ["text"] } })
+        );
+    }
+
+    #[test]
+    fn session_update_caps_a_reply_within_what_the_service_accepts() {
+        let settings = SessionSettings {
+            instructions: "x".to_owned(),
+            voice: "marin".to_owned(),
+            tools: Vec::new(),
+            is_text_only: false,
+        };
+        let cap = session_update(&settings)["session"]["max_output_tokens"].as_u64();
+        assert_eq!(cap, Some(u64::from(MAX_OUTPUT_TOKENS)));
+        // Far above the largest tool call (about 900 tokens), and within the service's 1..=4096.
+        assert!((1024..=4096).contains(&MAX_OUTPUT_TOKENS));
+    }
+
+    #[test]
+    fn text_replies_and_token_usage_are_read() {
+        assert_eq!(
+            parse_server_event(r#"{"type":"response.output_text.delta","delta":"hi"}"#),
+            Some(ServerEvent::TranscriptDelta("hi".to_owned()))
+        );
+        let done = r#"{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":120,"output_tokens":30}}}"#;
+        assert_eq!(
+            parse_server_event(done),
+            Some(ServerEvent::ResponseDone {
+                status: "completed".to_owned(),
+                usage: Some(Usage { input: 120, output: 30, ..Usage::default() })
+            })
+        );
+        let detailed = r#"{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":300,"output_tokens":40,
+            "input_token_details":{"text_tokens":100,"audio_tokens":150,"image_tokens":50,
+                "cached_tokens_details":{"text_tokens":60,"audio_tokens":10,"image_tokens":0}},
+            "output_token_details":{"text_tokens":15,"audio_tokens":25}}}}"#;
+        let Some(ServerEvent::ResponseDone { usage: Some(usage), .. }) = parse_server_event(detailed) else {
+            panic!("no usage read");
+        };
+        assert_eq!(
+            usage.details,
+            UsageDetails {
+                text_in: 100,
+                cached_text_in: 60,
+                audio_in: 150,
+                cached_audio_in: 10,
+                image_in: 50,
+                cached_image_in: 0,
+                text_out: 15,
+                audio_out: 25,
+            }
+        );
+        let bare = r#"{"type":"response.done","response":{"status":"completed"}}"#;
+        assert_eq!(
+            parse_server_event(bare),
+            Some(ServerEvent::ResponseDone { status: "completed".to_owned(), usage: None })
+        );
+    }
+
+    #[test]
+    fn a_partial_usage_object_gives_no_usage() {
+        for usage in [
+            r#"{"input_tokens":120}"#,
+            r#"{"output_tokens":30}"#,
+            "{}",
+            "null",
+            r#"{"input_tokens":"1","output_tokens":2}"#,
+        ] {
+            let done =
+                format!(r#"{{"type":"response.done","response":{{"status":"completed","usage":{usage}}}}}"#);
+            assert_eq!(
+                parse_server_event(&done),
+                Some(ServerEvent::ResponseDone { status: "completed".to_owned(), usage: None }),
+                "{usage}"
+            );
+        }
     }
 }

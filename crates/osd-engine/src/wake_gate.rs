@@ -128,7 +128,7 @@ impl WakeGate {
         }
         let fresh: Vec<TimedWord> = heard.into_iter().skip(self.ended_words).collect();
         let action = match self.awake {
-            Some(awake) => self.heard_awake(&fresh, awake, has_new_speech, now),
+            Some(awake) => self.heard_awake(fresh, awake, has_new_speech, now),
             None => self.heard_asleep(fresh, now),
         };
         if is_final {
@@ -169,7 +169,7 @@ impl WakeGate {
 
     fn heard_awake(
         &mut self,
-        fresh: &[TimedWord],
+        fresh: Vec<TimedWord>,
         awake: Awake,
         has_new_speech: bool,
         now: Duration,
@@ -177,7 +177,7 @@ impl WakeGate {
         if has_new_speech {
             self.note_activity(now);
         }
-        self.cache.set_pending(fresh.to_vec());
+        self.cache.set_pending(fresh);
         // The name said again while awake is only a way of speaking; it must not count as a
         // wake later.
         while self.cache.take_wake(&self.phrase).is_some() {}
@@ -226,8 +226,9 @@ impl WakeGate {
             return None;
         }
         self.end_conversation(now);
-        self.awake = Some(Awake { is_by_key: true, last_activity: now });
-        Some(WakeAction::Wake { audio_from: now, said_before: String::new() })
+        let floor = self.audio_floor;
+        self.awake = Some(Awake { is_by_key: true, last_activity: floor });
+        Some(WakeAction::Wake { audio_from: floor, said_before: String::new() })
     }
 
     /// Goes to sleep at once. `None` when already asleep.
@@ -971,5 +972,20 @@ mod tests {
         for seed in 0..500 {
             run_session(seed, 700, true);
         }
+    }
+
+    #[test]
+    fn wake_now_with_an_earlier_time_respects_the_audio_floor() {
+        let mut gate = gate();
+        woken(&mut gate, 0);
+        assert_eq!(gate.sleep_now(Duration::from_secs(30)), Some(WakeAction::Sleep));
+        assert_eq!(
+            gate.wake_now(Duration::from_secs(5)),
+            Some(WakeAction::Wake { audio_from: Duration::from_secs(30), said_before: String::new() })
+        );
+        // Last activity starts at the floor too, so the next tick at 30s does not sleep early.
+        assert_eq!(gate.tick(Duration::from_secs(30)), None);
+        assert_eq!(gate.tick(Duration::from_secs(49)), None);
+        assert_eq!(gate.tick(Duration::from_secs(50)), Some(WakeAction::Sleep));
     }
 }

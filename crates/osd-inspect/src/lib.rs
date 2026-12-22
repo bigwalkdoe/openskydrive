@@ -5,6 +5,8 @@
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod read;
+pub mod video;
 
 use std::fmt::Write;
 
@@ -61,6 +63,9 @@ pub enum InspectError {
     /// The frontmost app has no window to act on.
     #[error("The frontmost app has no window to arrange.")]
     NoWindow,
+    /// The screen could not be asked what lies at a point, or did not answer in time.
+    #[error("Could not read what is at that point.")]
+    NotRead,
     /// The app did not carry out a change to its window.
     #[error("The app did not let its window {0}.")]
     WindowRefused(&'static str),
@@ -155,7 +160,10 @@ fn collect(
         if let Some(title) = title {
             let _ = write!(line, " \"{}\"", shorten(title, max_text));
         }
-        if let Some(value) = value {
+        // A password field's value is never shown, whatever reached the tree.
+        if element.role == "SecureTextField" {
+            line.push_str(" = hidden");
+        } else if let Some(value) = value {
             let _ = write!(line, " = \"{}\"", shorten(value, max_text));
         }
         if let Some([left, top, right, bottom]) = element.frame.and_then(to_picture) {
@@ -173,17 +181,78 @@ fn collect(
 
 /// Keeps at most `max` characters on one line, marking any cut with an ellipsis.
 fn shorten(text: &str, max: usize) -> String {
-    let single_line: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    if single_line.chars().count() <= max {
-        return single_line;
+    let mut out = String::with_capacity(max.min(text.len()));
+    let mut chars = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    out.extend(chars.by_ref().take(max));
+    if chars.next().is_some() {
+        out.push('…');
     }
-    let kept: String = single_line.chars().take(max).collect();
-    format!("{kept}…")
+    out
+}
+
+/// Roles whose value is what the person or the assistant typed, not what the app shows.
+const EDITABLE_ROLES: [&str; 5] = ["TextField", "TextArea", "ComboBox", "SecureTextField", "SearchField"];
+
+/// The text the interface shows: every title and value, one per line, in tree order. The
+/// values of editable fields are left out, so text just typed into a search field is not
+/// mistaken for the page answering. Nothing is cut short.
+pub fn shown_text(root: &Element) -> String {
+    let mut lines = Vec::new();
+    let mut pending = vec![root];
+    while let Some(element) = pending.pop() {
+        if let Some(title) = element.title.as_deref().filter(|title| !title.trim().is_empty()) {
+            lines.push(title);
+        }
+        let is_editable = EDITABLE_ROLES.contains(&element.role.as_str());
+        if let Some(value) = element.value.as_deref().filter(|value| !is_editable && !value.trim().is_empty())
+        {
+            lines.push(value);
+        }
+        // A web field shows what was typed in it as text inside it too: skipped whole.
+        if !is_editable {
+            // Reversed, so the stack hands the children out in their own order.
+            pending.extend(element.children.iter().rev());
+        }
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shown_text_lists_titles_and_values_but_not_what_was_typed_into_fields() {
+        let root = Element {
+            role: "Window".to_owned(),
+            title: Some("Results".to_owned()),
+            children: vec![
+                Element {
+                    children: vec![leaf("StaticText", None, Some("mechanical keyboards"))],
+                    ..leaf("TextField", Some("Search"), Some("mechanical keyboards"))
+                },
+                leaf("Link", Some("Top keyboards of 2026"), None),
+                leaf("StaticText", None, Some("42 results")),
+                leaf("ComboBox", None, Some("typed")),
+                leaf("Group", Some("  "), None),
+            ],
+            ..Element::default()
+        };
+        assert_eq!(shown_text(&root), "Results\nSearch\nTop keyboards of 2026\n42 results");
+    }
+
+    #[test]
+    fn the_outline_never_shows_a_password_value() {
+        let root = Element {
+            role: "Window".to_owned(),
+            children: vec![leaf("SecureTextField", Some("Password"), Some("hunter2"))],
+            ..Element::default()
+        };
+        let snapshot = Snapshot { app_name: "Safari".to_owned(), bundle_id: None, process_id: 1, root };
+        let outline = render(&snapshot, |_| None, RenderLimits { max_lines: 50, max_text: 80 });
+        assert!(outline.contains("SecureTextField \"Password\" = hidden"), "{outline}");
+        assert!(!outline.contains("hunter2"));
+    }
 
     #[test]
     fn halves_share_the_area_without_a_gap_or_an_overlap() {
@@ -338,5 +407,11 @@ mod tests {
     fn control_characters_become_spaces() {
         let text = render(&snapshot(leaf("Text", None, Some("a\nb"))), whole, RenderLimits::default());
         assert!(text.contains("= \"a b\""));
+    }
+
+    #[test]
+    fn shorten_handles_zero_exact_and_control_char_boundaries() {
+        assert_eq!([shorten("", 0), shorten("a", 0)], ["", "…"]);
+        assert_eq!([shorten("a\nb", 3), shorten("a\tb", 2), shorten("héllo", 2)], ["a b", "a …", "hé…"]);
     }
 }

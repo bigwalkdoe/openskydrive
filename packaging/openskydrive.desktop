@@ -9,4 +9,3 @@ Type=Application
 Categories=Utility;
 Keywords=voice;assistant;AI;control;
 StartupNotify=true
-MimeType=x-scheme-handler/openskydrive;

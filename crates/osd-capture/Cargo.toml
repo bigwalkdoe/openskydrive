@@ -11,10 +11,16 @@ ashpd = { version = "0.14.3", features = ["screencast"] }
 image = { version = "0.25.10", features = ["jpeg"] }
 pipewire = "0.10.1"
 thiserror = "2.0.21"
-tracing = "0.1"
-tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "time"] }
 [lints]
 workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+image = { version = "0.25.10", features = ["jpeg"] }
+ashpd = { version = "0.14.3", features = ["screencast", "remote_desktop"] }
+pipewire = "0.10.1"
+tempfile = "3"
+tracing = "0.1"
+tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
@@ -24,3 +30,12 @@ objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
 objc2-foundation = "0.3.2"
 objc2-screen-capture-kit = "0.3.2"
+objc2-vision = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "VNObservation",
+    "VNRecognizeTextRequest",
+    "VNRequest",
+    "VNRequestHandler",
+    "VNTypes",
+] }

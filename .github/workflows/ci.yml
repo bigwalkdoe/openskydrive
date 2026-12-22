@@ -29,9 +29,9 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: Lint
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked --features osd-board/macos
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --features osd-board/macos
       - name: Build the app bundle
         run: scripts/bundle.sh release
 
@@ -43,13 +43,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Install system libraries
-        # gtk4-layer-shell's pkg-config name differs per distribution; this job pins
-        # the Ubuntu name it was tested with.
+        # The gtk4-layer-shell-sys crate needs libgtk4-layer-shell-dev (pkg-config name
+        # gtk4-layer-shell-0); libgtk-layer-shell-dev is the GTK3 library.
+        # libspa-sys uses bindgen at build time, which needs clang.
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libgtk-4-dev libgtk-layer-shell-dev libxkbcommon-dev libasound2-dev \
-            pkg-config
+            libgtk-4-dev libgtk4-layer-shell-dev libpipewire-0.3-dev libxkbcommon-dev libasound2-dev \
+            pkg-config clang
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - name: Format

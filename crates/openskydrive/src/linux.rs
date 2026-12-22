@@ -25,7 +25,9 @@ const KEY_GAP: Duration = osd_input::KEY_GAP;
 /// # Errors
 /// Returns an error only when writing the message to standard output fails.
 pub fn run(cli: Cli) -> anyhow::Result<()> {
-    let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::DEBUG).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .try_init();
     let Cli { command, working_dir, .. } = cli;
     let base = working_dir.as_deref();
     let Some(command) = command else {
@@ -69,20 +71,37 @@ fn run_session(options: crate::RunOptions) -> anyhow::Result<()> {
     let centre = ScreenPoint { x: geometry.width / 2.0, y: geometry.height / 2.0 };
     let sink: SessionSink = match options.input_backend {
         InputBackend::Portal => SessionSink::Portal(
-            LinuxEventSink::new(centre).context("could not open the portal input backend")?,
+            LinuxEventSink::new(centre, (geometry.width as u32, geometry.height as u32))
+                .context("could not open the portal input backend")?,
         ),
         InputBackend::Uinput => SessionSink::Uinput(
-            UinputEventSink::new(centre)
+            UinputEventSink::new(centre, (geometry.width as u32, geometry.height as u32))
                 .context("could not open the uinput input backend; run `scripts/setup-uinput.sh`")?,
         ),
     };
     let executor = Arc::new(Mutex::new(Executor::new(sink, geometry, ExecutorConfig::default())));
     let overlay = install(geometry.points_per_pixel).context("there is no screen to draw the overlay on")?;
-    let succeeded = run_lines(|command| execute_command(command, &executor, &overlay));
-    if let Err(error) = lock(&executor).release_all() {
-        tracing::error!(%error, "could not release held input");
-    }
-    std::process::exit(if succeeded { 0 } else { 1 });
+
+    // The GTK main loop owns the overlay window, so the command loop runs on a
+    // worker thread and the main thread runs the loop. The worker exits the
+    // process when the input stream ends, which also stops the GTK loop.
+    let worker_executor = Arc::clone(&executor);
+    std::thread::spawn(move || {
+        let succeeded = run_lines(|command| execute_command(command, &worker_executor, &overlay));
+        if let Err(error) = lock(&worker_executor).release_all() {
+            tracing::error!(%error, "could not release held input");
+        }
+        // Stop the GTK loop before exiting, so the overlay is not redrawn while
+        // the process tears down; the main thread exits with the same code.
+        let code = if succeeded { 0 } else { 1 };
+        osd_overlay::request_shutdown(code);
+        let _ = osd_overlay::wait_shutdown_timeout(Duration::from_secs(2));
+        std::process::exit(code);
+    });
+
+    // The main thread runs the GTK loop: the overlay and the confirm chip draw
+    // and take clicks on it. It never returns.
+    osd_overlay::run_event_loop();
 }
 
 /// One input session: the portal backend or the uinput backend.
@@ -155,9 +174,9 @@ fn execute_command(
     if matches!(command, Command::Inspect) {
         return Err(InputError::Other("inspect is not available on Linux".into()));
     }
-    if matches!(command, Command::Open(_) | Command::Window(_)) {
+    if matches!(command, Command::Open(_) | Command::OpenAddress(_) | Command::Window(_)) {
         return Err(InputError::Other(
-            "opening apps and arranging windows is not available on Linux yet".into(),
+            "opening apps, opening web addresses and arranging windows are not available on Linux".into(),
         ));
     }
     if matches!(command, Command::Find(_) | Command::Aimed { .. }) {

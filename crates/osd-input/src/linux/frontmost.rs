@@ -13,7 +13,7 @@ const KWIN_INTERFACE: &str = "org.kde.KWin";
 /// Returns the application name of the frontmost window, or `None` when it
 /// cannot be determined (not a KWin session, or the query failed).
 pub fn frontmost_app() -> Option<String> {
-    let connection = Connection::system().ok()?;
+    let connection = Connection::session().ok()?;
     // The active window is exposed as a KWin window object path.
     let window_object: OwnedObjectPath = connection
         .call_method(Some("org.kde.KWin"), KWIN_PATH, Some(KWIN_INTERFACE), "activeWindow", &())
@@ -53,7 +53,7 @@ mod tests {
 
     #[test]
     fn no_connection_returns_none() {
-        // In a hermetic test environment there is no system bus, so this is None.
+        // In a hermetic test environment there is no session bus, so this is None.
         let _ = frontmost_app();
     }
 

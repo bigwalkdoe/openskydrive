@@ -39,6 +39,15 @@ const CELL_THRESHOLD: u8 = 16;
 /// cursor or a ticking clock stays below this; a new window or dialog does not.
 const CHANGED_SHARE: f64 = 0.015;
 
+/// A picture's raw pixels, as [`PixelLayout`] describes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pixels {
+    /// How the samples are laid out.
+    pub layout: PixelLayout,
+    /// The samples, `layout.bytes_per_row * layout.height` bytes.
+    pub data: Vec<u8>,
+}
+
 /// Layout of raw pixel data, as rows of packed samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelLayout {
@@ -186,6 +195,8 @@ pub const ZOOM_FACTOR: f64 = 3.0;
 /// The part of a `width` x `height` picture shown when zooming in on `(x, y)`: one
 /// [`ZOOM_FACTOR`]th of each side, centred on the point and moved to stay inside the picture.
 pub fn zoom_region(x: f64, y: f64, width: f64, height: f64) -> Region {
+    let width = if width.is_finite() { width.max(0.0) } else { 0.0 };
+    let height = if height.is_finite() { height.max(0.0) } else { 0.0 };
     let (region_width, region_height) = (width / ZOOM_FACTOR, height / ZOOM_FACTOR);
     // A point that is not a number is read as the picture's centre; an infinite one is
     // clamped to the nearest edge like any other point outside the picture.
@@ -194,6 +205,137 @@ pub fn zoom_region(x: f64, y: f64, width: f64, height: f64) -> Region {
     let left = (x - region_width / 2.0).clamp(0.0, (width - region_width).max(0.0));
     let top = (y - region_height / 2.0).clamp(0.0, (height - region_height).max(0.0));
     Region { left, top, right: left + region_width, bottom: top + region_height }
+}
+
+/// A line of text read off a picture, with where it is in the recogniser's coordinates:
+/// fractions of the picture from its bottom left, so a higher `top` is nearer the top.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextLine {
+    /// The line's top edge, from 0 (bottom) to 1 (top).
+    pub top: f64,
+    /// The line's left edge, from 0 to 1.
+    pub left: f64,
+    /// The line's width, as a fraction of the picture's width.
+    pub width: f64,
+    /// The line's height, as a fraction of the picture's height.
+    pub height: f64,
+    /// What it says.
+    pub text: String,
+}
+
+/// Where a line of text is on its picture, in fractions of the picture from its top-left
+/// corner, as a board's marks are placed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextBox {
+    /// The left edge, from 0 to 1.
+    pub x: f64,
+    /// The top edge, from 0 (top) to 1.
+    pub y: f64,
+    /// The width, from 0 to 1.
+    pub width: f64,
+    /// The height, from 0 to 1.
+    pub height: f64,
+}
+
+impl TextLine {
+    /// The line's box measured from the top-left, kept inside the picture, or `None` when
+    /// the recogniser gave something that is not a finite box.
+    pub fn top_left_box(&self) -> Option<TextBox> {
+        let numbers = [self.top, self.left, self.width, self.height];
+        if !numbers.iter().all(|n| n.is_finite()) || self.width < 0.0 || self.height < 0.0 {
+            return None;
+        }
+        let left = self.left.clamp(0.0, 1.0);
+        let right = (self.left + self.width).clamp(0.0, 1.0);
+        let top = (1.0 - self.top).clamp(0.0, 1.0);
+        let bottom = (1.0 - self.top + self.height).clamp(0.0, 1.0);
+        Some(TextBox { x: left, y: top, width: right - left, height: bottom - top })
+    }
+}
+
+/// How many rows a picture's height is split into for reading order: lines whose tops fall
+/// in the same row are one row of text, read left to right.
+const TEXT_ROWS: f64 = 100.0;
+
+/// The row a line's top falls in, counted from the bottom. Anything that is not a finite
+/// number counts as row 0, so the order stays total whatever the recogniser returns.
+fn text_row(top: f64) -> i64 {
+    if top.is_finite() { (top * TEXT_ROWS).round() as i64 } else { 0 }
+}
+
+/// The lines' texts in reading order: top row first, each row left to right, blank lines
+/// left out. Rows are fixed bands rather than "close to the previous line", because closeness
+/// is not transitive and a sort needs a consistent order (Rust's sort may panic without one).
+pub fn reading_order(lines: Vec<TextLine>) -> Vec<String> {
+    reading_order_lines(lines).into_iter().map(|line| line.text).collect()
+}
+
+/// The lines themselves in reading order, as [`reading_order`] orders their texts, blank
+/// lines left out.
+pub fn reading_order_lines(mut lines: Vec<TextLine>) -> Vec<TextLine> {
+    lines.sort_by(|a, b| text_row(b.top).cmp(&text_row(a.top)).then(a.left.total_cmp(&b.left)));
+    lines.retain(|line| !line.text.trim().is_empty());
+    lines
+}
+
+/// How carefully text is read off a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextLevel {
+    /// Vision's accurate reader: best on small or dense text, about 70 to 130 ms on a frame
+    /// once loaded. Its first use in an app compiles a model for that app, which took 25 to
+    /// 30 s on an M-series Mac; macOS keeps the result in the app's caches folder.
+    Accurate,
+    /// Vision's fast reader: misses more small text, but has no first-use cost (about 100 ms
+    /// cold, 20 ms warm).
+    Fast,
+}
+
+/// The level to read a frame at when the reader must answer quickly: accurate once its
+/// model is loaded in this process, fast until then (the accurate one would hold the read
+/// for its whole first-use compile).
+pub fn quick_text_level(is_accurate_ready: bool) -> TextLevel {
+    if is_accurate_ready { TextLevel::Accurate } else { TextLevel::Fast }
+}
+
+/// A small white BMP with a black bar: a picture to load a text reader's model with, made
+/// without any image library. Rows are stored bottom up, 24 bits a pixel, padded to 4 bytes.
+pub fn warm_up_bmp(width: u32, height: u32) -> Vec<u8> {
+    const HEADER_BYTES: u32 = 14 + 40;
+    let row_bytes = (width.saturating_mul(3).saturating_add(3)) / 4 * 4;
+    let pixel_bytes = row_bytes.saturating_mul(height);
+    let file_bytes = HEADER_BYTES.saturating_add(pixel_bytes);
+    let mut bmp = Vec::with_capacity(file_bytes as usize);
+    // The file header: magic, size, two reserved words, where the pixels start.
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_bytes.to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&HEADER_BYTES.to_le_bytes());
+    // The information header: its size, the dimensions, one plane, 24 bits, no compression,
+    // the pixel bytes, 72 dpi both ways, no palette.
+    bmp.extend_from_slice(&40_u32.to_le_bytes());
+    bmp.extend_from_slice(&width.to_le_bytes());
+    bmp.extend_from_slice(&height.to_le_bytes());
+    bmp.extend_from_slice(&1_u16.to_le_bytes());
+    bmp.extend_from_slice(&24_u16.to_le_bytes());
+    bmp.extend_from_slice(&0_u32.to_le_bytes());
+    bmp.extend_from_slice(&pixel_bytes.to_le_bytes());
+    bmp.extend_from_slice(&2835_u32.to_le_bytes());
+    bmp.extend_from_slice(&2835_u32.to_le_bytes());
+    bmp.extend_from_slice(&[0; 8]);
+    let (bar_top, bar_bottom) = (height / 3, height.saturating_sub(height / 3));
+    let (bar_left, bar_right) = (width / 8, width.saturating_sub(width / 8));
+    for row in 0..height {
+        let mut written = 0;
+        for column in 0..width {
+            let is_bar = (bar_top..bar_bottom).contains(&row) && (bar_left..bar_right).contains(&column);
+            let value = if is_bar { 0 } else { 255 };
+            bmp.extend_from_slice(&[value; 3]);
+            written += 3;
+        }
+        debug_assert!(written <= row_bytes, "a row's pixels fit in its padded length");
+        bmp.resize(bmp.len() + row_bytes.saturating_sub(written) as usize, 0);
+    }
+    bmp
 }
 
 /// How long to wait for the screen to stop changing after the assistant has acted.
@@ -268,6 +410,11 @@ impl ChangeDetector {
         is_same_screen(&self.last, &frame.thumbnail)
     }
 
+    /// The thumbnail of the picture the model has; empty before the first one.
+    pub fn last(&self) -> &[u8] {
+        &self.last
+    }
+
     /// Remembers `frame` as the picture the model now has.
     pub fn remember(&mut self, frame: &Frame) {
         self.last.clone_from(&frame.thumbnail);
@@ -276,7 +423,102 @@ impl ChangeDetector {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quick_reads_are_accurate_only_once_the_model_is_loaded() {
+        assert_eq!(super::quick_text_level(true), super::TextLevel::Accurate);
+        assert_eq!(super::quick_text_level(false), super::TextLevel::Fast);
+    }
+
+    #[test]
+    fn the_warm_up_picture_is_a_well_formed_bmp() {
+        let read_u32 = |bytes: &[u8], at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        let bmp = super::warm_up_bmp(5, 3);
+        // Rows of 5 pixels are 15 bytes, padded to 16.
+        assert_eq!(bmp.len(), 54 + 16 * 3);
+        assert_eq!(&bmp[..2], b"BM");
+        assert_eq!(read_u32(&bmp, 2) as usize, bmp.len());
+        assert_eq!(read_u32(&bmp, 10), 54, "pixels start after the headers");
+        assert_eq!((read_u32(&bmp, 18), read_u32(&bmp, 22)), (5, 3));
+        assert_eq!(u16::from_le_bytes([bmp[28], bmp[29]]), 24);
+        assert_eq!(read_u32(&bmp, 34), 16 * 3);
+        // The bar is black in the middle row, the corners white, the padding zero.
+        let pixel = |row: usize, column: usize| bmp[54 + row * 16 + column * 3];
+        assert_eq!((pixel(0, 0), pixel(1, 2), pixel(2, 4)), (255, 0, 255));
+        assert_eq!(bmp[54 + 15], 0);
+        let even = super::warm_up_bmp(4, 2);
+        assert_eq!(even.len(), 54 + 12 * 2, "rows already a multiple of four are not padded");
+        assert_eq!(super::warm_up_bmp(0, 0).len(), 54);
+    }
+
     use super::*;
+
+    fn line(top: f64, left: f64, text: &str) -> TextLine {
+        TextLine { top, left, width: 0.1, height: 0.05, text: text.to_owned() }
+    }
+
+    #[test]
+    fn a_line_box_is_measured_from_the_top_left_and_kept_inside_the_picture() {
+        let boxed = TextLine { top: 0.9, left: 0.25, width: 0.5, height: 0.1, text: "x".to_owned() };
+        let found = boxed.top_left_box().expect("a box");
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(
+            close(found.x, 0.25)
+                && close(found.y, 0.1)
+                && close(found.width, 0.5)
+                && close(found.height, 0.1)
+        );
+        // A box hanging over the edges is cut to the picture.
+        let over = TextLine { top: 1.05, left: -0.1, width: 0.3, height: 0.2, text: "x".to_owned() };
+        let cut = over.top_left_box().expect("a box");
+        assert!(close(cut.x, 0.0) && close(cut.y, 0.0) && close(cut.width, 0.2) && close(cut.height, 0.15));
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert!(TextLine { top: bad, ..boxed.clone() }.top_left_box().is_none());
+            assert!(TextLine { width: bad, ..boxed.clone() }.top_left_box().is_none());
+        }
+        assert!(TextLine { height: -0.1, ..boxed.clone() }.top_left_box().is_none());
+    }
+
+    #[test]
+    fn the_lines_in_reading_order_keep_their_boxes() {
+        let lines = vec![line(0.2, 0.1, "bottom"), line(0.9, 0.5, "title"), line(0.5, 0.0, " ")];
+        let ordered = reading_order_lines(lines);
+        let texts: Vec<&str> = ordered.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, ["title", "bottom"]);
+        assert!(ordered.iter().all(|line| line.width == 0.1));
+    }
+
+    #[test]
+    fn text_reads_top_row_first_then_left_to_right() {
+        let lines = vec![
+            line(0.2, 0.1, "bottom"),
+            line(0.801, 0.6, "right"),
+            line(0.799, 0.1, "left"),
+            line(0.9, 0.5, "title"),
+            line(0.5, 0.0, "   "),
+        ];
+        assert_eq!(reading_order(lines), ["title", "left", "right", "bottom"]);
+    }
+
+    #[test]
+    fn reading_order_is_total_for_chained_near_rows_and_odd_numbers() {
+        // Tops 0.004 apart chain across many "close" pairs: a closeness comparator is not a
+        // total order here. Bands keep it consistent, with no panic and a stable result.
+        let mut lines: Vec<TextLine> = (0..400)
+            .map(|n| {
+                let n = f64::from(n);
+                line(0.2 + (n * 0.004) % 0.6, n / 400.0, &format!("t{n}"))
+            })
+            .collect();
+        lines.push(line(f64::NAN, 0.5, "nan"));
+        lines.push(line(f64::INFINITY, f64::NAN, "inf"));
+        lines.push(line(0.5, f64::NEG_INFINITY, "far left"));
+        let once = reading_order(lines.clone());
+        lines.reverse();
+        assert_eq!(reading_order(lines), once, "the order does not depend on the input order");
+        assert_eq!(once.len(), 403);
+    }
 
     fn frame(thumbnail: Vec<u8>) -> Frame {
         Frame { jpeg: Vec::new(), width: 2, height: 2, thumbnail }
@@ -699,6 +941,17 @@ mod tests {
     }
 
     #[test]
+    fn negative_and_non_finite_picture_sizes_produce_valid_zero_regions() {
+        let zero = Region { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
+        for (width, height) in [(-30.0, -30.0), (f64::NAN, f64::INFINITY), (f64::NEG_INFINITY, f64::NAN)] {
+            assert_eq!(zoom_region(10.0, 20.0, width, height), zero);
+        }
+        let partial = zoom_region(100.0, 150.0, -10.0, 300.0);
+        assert_eq!((partial.left, partial.right), (0.0, 0.0));
+        assert!(partial.top >= 0.0 && partial.bottom <= 300.0 && partial.top <= partial.bottom);
+    }
+
+    #[test]
     fn nan_inputs_to_zoom_do_not_panic() {
         let _ = zoom_region(f64::NAN, f64::NAN, 1200.0, 900.0);
         let _ = zoom_region(1.0, 1.0, f64::NAN, f64::NAN);
@@ -750,5 +1003,42 @@ mod tests {
         };
         assert!(thumbnail(&[], total_overflow).is_empty());
         assert!(sample_coord(THUMBNAIL_COLUMNS - 1, 2, usize::MAX, THUMBNAIL_COLUMNS) < usize::MAX);
+    }
+
+    #[test]
+    fn a_line_box_flips_visions_bottom_left_origin_to_the_top_left() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        // A line at the very top of the picture (Vision y 0.9 to 1.0) is at y 0 from the top.
+        let top = TextLine { top: 1.0, left: 0.0, width: 1.0, height: 0.1, text: "t".to_owned() };
+        let found = top.top_left_box().expect("a box");
+        assert!(close(found.y, 0.0) && close(found.height, 0.1));
+        // A line at the very bottom (Vision y 0 to 0.1) is at y 0.9 from the top.
+        let bottom = TextLine { top: 0.1, left: 0.0, width: 1.0, height: 0.1, text: "b".to_owned() };
+        let found = bottom.top_left_box().expect("a box");
+        assert!(close(found.y, 0.9) && close(found.y + found.height, 1.0));
+        // A higher line (greater Vision top) has a smaller y, so reading order maps to rising y.
+        let high = TextLine { top: 0.8, ..bottom.clone() }.top_left_box().expect("a box");
+        let low = TextLine { top: 0.3, ..bottom }.top_left_box().expect("a box");
+        assert!(high.y < low.y);
+    }
+
+    #[test]
+    fn a_line_box_with_odd_numbers_is_cut_or_dropped_never_out_of_range() {
+        let base = TextLine { top: 0.5, left: 0.5, width: 0.2, height: 0.2, text: "x".to_owned() };
+        for bad in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            assert!(TextLine { left: bad, ..base.clone() }.top_left_box().is_none());
+            assert!(TextLine { height: bad, ..base.clone() }.top_left_box().is_none());
+        }
+        assert!(TextLine { width: -0.001, ..base.clone() }.top_left_box().is_none());
+        // Wholly outside the picture gives an empty box on the edge, still within 0..1.
+        for (top, left) in [(5.0, 0.5), (-5.0, 0.5), (0.5, 5.0), (0.5, -5.0)] {
+            let found = TextLine { top, left, ..base.clone() }.top_left_box().expect("a box");
+            for n in [found.x, found.y, found.width, found.height] {
+                assert!((0.0..=1.0).contains(&n), "{top} {left}: {n}");
+            }
+            assert!(found.x + found.width <= 1.0 + 1e-9 && found.y + found.height <= 1.0 + 1e-9);
+        }
+        let zero = TextLine { width: 0.0, height: 0.0, ..base }.top_left_box().expect("a box");
+        assert!(zero.width == 0.0 && zero.height == 0.0);
     }
 }

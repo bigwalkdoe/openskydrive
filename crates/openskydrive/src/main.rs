@@ -1,4 +1,9 @@
 //! OpenSkyDrive: voice-first computer control for macOS.
+//!
+//! The Linux build has helpers that are test-only, reserved, or not yet wired
+//! (for example the pointer-space hook), so `dead_code` is allowed there; macOS
+//! keeps the strict lint.
+#![cfg_attr(target_os = "linux", allow(dead_code))]
 
 #[cfg(target_os = "macos")]
 mod audio_check;
@@ -16,14 +21,26 @@ mod key_store;
 mod live;
 #[cfg(target_os = "linux")]
 mod live_linux;
+#[cfg(target_os = "linux")]
+mod live_shared;
+#[cfg(target_os = "macos")]
+mod reply_setting;
+mod risk;
 #[cfg(target_os = "macos")]
 mod runner;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod session_log;
 #[cfg(target_os = "macos")]
+mod settings;
+#[cfg(target_os = "macos")]
 mod setup;
 #[cfg(target_os = "macos")]
 mod status_item;
+mod task_words;
+mod toolbox;
+#[cfg(target_os = "macos")]
+mod tutor_setting;
+mod waiting;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -63,6 +80,7 @@ fn parse_seconds(text: &str) -> Result<f64, String> {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum CliCommand {
     /// Report which macOS permissions are granted.
     Doctor {
@@ -100,6 +118,16 @@ enum CliCommand {
         /// Also write one PNG of the overlay per mood into this folder.
         #[arg(long)]
         snapshots: Option<std::path::PathBuf>,
+        /// Play the longer tour of every motion and mood, each named on screen.
+        #[arg(long, conflicts_with = "idle")]
+        tour: bool,
+        /// Record the tour as timed frames of the overlay alone (no screen content) in this
+        /// folder, with a frame list for ffmpeg's concat demuxer.
+        #[arg(long, requires = "tour", conflicts_with = "idle")]
+        frames: Option<std::path::PathBuf>,
+        /// Only hold the cursor at rest for this many seconds, for measuring its idle cost.
+        #[arg(long, value_name = "SECONDS")]
+        idle: Option<u64>,
     },
     /// Print the record of the latest live session.
     Logs {
@@ -176,6 +204,15 @@ struct StartOptions {
     /// `find` off.
     #[arg(long, default_value = "gpt-6-luna")]
     locator_model: String,
+    /// The text model `explain` asks to plan a lesson. A fast one keeps the wait short: the
+    /// board shows step 1 within a few seconds. An empty name turns `explain` off.
+    #[arg(long, default_value = osd_board::lesson::DEFAULT_PLANNER_MODEL)]
+    lesson_model: String,
+    /// The reasoning effort asked of the lesson model; `default` sends none and leaves it to
+    /// the model.
+    #[arg(long, default_value = osd_board::lesson::DEFAULT_PLANNER_EFFORT,
+          value_parser = ["default", "none", "low", "medium", "high", "xhigh"])]
+    lesson_effort: String,
     /// Do not show the assistant's cursor, the wing that moves where it acts and shows whether
     /// it is listening, thinking or speaking. It can be turned back on from the menu bar.
     #[arg(long)]
@@ -185,7 +222,8 @@ struct StartOptions {
     no_update_check: bool,
     /// Sleep until the wake phrase is heard. While asleep the microphone is heard only on
     /// this Mac and nothing is sent; it sleeps again after a quiet spell or "go to sleep".
-    /// Needs the Speech Recognition permission.
+    /// Needs the Speech Recognition permission and Dictation turned on (System Settings >
+    /// Keyboard).
     #[arg(long)]
     wake_word: bool,
     /// The phrase that wakes it with --wake-word: two to four words.
@@ -198,6 +236,21 @@ struct StartOptions {
     /// Do not use echo cancellation. The microphone is then muted while the assistant speaks.
     #[arg(long)]
     no_echo_cancellation: bool,
+    /// A JSON file naming MCP servers to start, such as a Playwright browser, and which of
+    /// their tools the model may use (its full path). Off unless given; see
+    /// `examples/mcp-playwright.json` in the repository.
+    #[arg(long)]
+    mcp_config: Option<std::path::PathBuf>,
+    /// Do not offer the chess tool, which asks a local Stockfish for moves when one is
+    /// installed (`brew install stockfish`); the model then chooses chess moves itself.
+    #[arg(long)]
+    no_chess_engine: bool,
+    /// Also let the chess tool help, for this session, in games against a person who knows
+    /// and agreed, such as a friend on a stream; never rated, arena or tournament games, or
+    /// strangers. Lichess and chess.com forbid engine help against people in any game,
+    /// casual ones included, so an account can still be closed for it.
+    #[arg(long, conflicts_with = "no_chess_engine")]
+    chess_engine_everywhere: bool,
     /// Exit once the model finishes a reply without asking to act.
     #[arg(long)]
     exit_when_idle: bool,
@@ -276,8 +329,13 @@ fn main() -> anyhow::Result<()> {
         CliCommand::Start(options) => live::run(options),
         CliCommand::Logs { path, list } => show_logs(path, list),
         CliCommand::AudioCheck => audio_check::run(),
-        CliCommand::CursorDemo { snapshots } => {
-            cursor_demo::run(snapshots.map(|folder| resolve(base, &folder)))
+        CliCommand::CursorDemo { snapshots, tour, frames, idle } => {
+            cursor_demo::run(cursor_demo::DemoOptions {
+                snapshots: snapshots.map(|folder| resolve(base, &folder)),
+                is_tour: tour,
+                frames: frames.map(|folder| resolve(base, &folder)),
+                idle_seconds: idle,
+            })
         }
         CliCommand::Run(mut options) => {
             options.snapshot = options.snapshot.map(|path| resolve(base, &path));
@@ -596,12 +654,12 @@ mod tests {
     fn cursor_demo_parses_with_and_without_a_snapshot_folder() {
         assert!(matches!(
             parse_cli(&["cursor-demo"]),
-            Ok(Cli { command: Some(CliCommand::CursorDemo { snapshots: None }), .. })
+            Ok(Cli { command: Some(CliCommand::CursorDemo { snapshots: None, tour: false, .. }), .. })
         ));
         let parsed = parse_cli(&["cursor-demo", "--snapshots", "out/pngs"]);
         assert!(matches!(
             parsed,
-            Ok(Cli { command: Some(CliCommand::CursorDemo { snapshots: Some(ref folder) }), .. })
+            Ok(Cli { command: Some(CliCommand::CursorDemo { snapshots: Some(ref folder), .. }), .. })
                 if folder == std::path::Path::new("out/pngs")
         ));
     }
@@ -610,5 +668,58 @@ mod tests {
     fn cursor_demo_needs_a_folder_after_snapshots_and_rejects_unknown_flags() {
         assert!(parse_cli(&["cursor-demo", "--snapshots"]).is_err());
         assert!(parse_cli(&["cursor-demo", "--no-cursor"]).is_err());
+    }
+
+    #[test]
+    fn cursor_demo_takes_a_tour_with_frames_or_an_idle_time() {
+        assert!(matches!(
+            parse_cli(&["cursor-demo", "--tour", "--frames", "out/frames"]),
+            Ok(Cli {
+                command: Some(CliCommand::CursorDemo { tour: true, frames: Some(_), idle: None, .. }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_cli(&["cursor-demo", "--idle", "30"]),
+            Ok(Cli { command: Some(CliCommand::CursorDemo { tour: false, idle: Some(30), .. }), .. })
+        ));
+        // Frames are only recorded on the tour, and a tour is not an idle wait.
+        assert!(parse_cli(&["cursor-demo", "--frames", "out"]).is_err());
+        assert!(parse_cli(&["cursor-demo", "--tour", "--idle", "5"]).is_err());
+        assert!(parse_cli(&["cursor-demo", "--idle", "soon"]).is_err());
+    }
+
+    #[test]
+    fn cursor_demo_idle_accepts_zero_and_rejects_negative_or_missing_values() {
+        assert!(matches!(
+            parse_cli(&["cursor-demo", "--idle", "0"]),
+            Ok(Cli { command: Some(CliCommand::CursorDemo { idle: Some(0), tour: false, .. }), .. })
+        ));
+        assert!(parse_cli(&["cursor-demo", "--idle", "-5"]).is_err());
+        assert!(parse_cli(&["cursor-demo", "--idle"]).is_err());
+        assert!(parse_cli(&["cursor-demo", "--idle", "1.5"]).is_err());
+    }
+
+    #[test]
+    fn cursor_demo_snapshots_and_tour_can_be_combined() {
+        assert!(matches!(
+            parse_cli(&["cursor-demo", "--snapshots", "out/pngs", "--tour"]),
+            Ok(Cli {
+                command: Some(CliCommand::CursorDemo {
+                    snapshots: Some(_),
+                    tour: true,
+                    frames: None,
+                    idle: None
+                }),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn cursor_demo_frames_needs_a_value_and_a_tour() {
+        assert!(parse_cli(&["cursor-demo", "--tour", "--frames"]).is_err());
+        assert!(parse_cli(&["cursor-demo", "--frames"]).is_err());
+        assert!(parse_cli(&["cursor-demo", "--frames", "out", "--idle", "3"]).is_err());
     }
 }

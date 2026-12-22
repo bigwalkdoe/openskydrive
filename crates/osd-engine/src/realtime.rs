@@ -1,6 +1,7 @@
 //! The WebSocket connection to the OpenAI Realtime API.
 
 use crate::protocol::SessionSettings;
+use crate::reply_mode::SharedReplyMode;
 use crate::session::Session;
 use crate::{EngineError, EngineEvent, EngineInput};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -77,7 +78,7 @@ pub async fn run(
     events: UnboundedSender<EngineEvent>,
 ) -> Result<(), EngineError> {
     let mut on_event = |event| events.send(event).is_ok();
-    run_session(config, &mut inputs, &mut on_event).await.map(|_| ())
+    run_session(config, SharedReplyMode::default(), &mut inputs, &mut on_event).await.map(|_| ())
 }
 
 /// How long the service may take to answer the connection, and then to accept the session.
@@ -103,15 +104,20 @@ struct Timeouts {
 /// A session that reaches `max_session` ends at the next moment the model is neither
 /// replying nor acting, and at the latest four minutes later.
 ///
+/// Each reply is spoken or written as `reply_mode` says when it is asked for.
+///
 /// # Errors
 /// Returns an error when the connection cannot be opened, the service does not accept the
 /// session in time, or the connection breaks.
 pub async fn run_session(
     config: RealtimeConfig,
+    reply_mode: SharedReplyMode,
     inputs: &mut UnboundedReceiver<EngineInput>,
     on_event: &mut (dyn FnMut(EngineEvent) -> bool + Send),
 ) -> Result<SessionEnd, EngineError> {
-    if !config.model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')) {
+    if config.model.is_empty()
+        || !config.model.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+    {
         return Err(EngineError::Connection("the model name has unexpected characters".to_owned()));
     }
     let mut request = format!("{ENDPOINT}?model={}", config.model)
@@ -131,7 +137,7 @@ pub async fn run_session(
         .map_err(|error| EngineError::Connection(error.to_string()))?;
     drive_session(
         socket,
-        config.settings,
+        Session::with_reply_mode(config.settings, reply_mode),
         config.max_session,
         Timeouts { ready: SETUP_TIMEOUT, send: SEND_TIMEOUT, close: CLOSE_TIMEOUT },
         inputs,
@@ -142,7 +148,7 @@ pub async fn run_session(
 
 async fn drive_session<S>(
     socket: S,
-    settings: SessionSettings,
+    mut session: Session,
     max_session: Option<Duration>,
     timeouts: Timeouts,
     inputs: &mut UnboundedReceiver<EngineInput>,
@@ -152,7 +158,6 @@ where
     S: Sink<Message, Error = WsError> + Stream<Item = Result<Message, WsError>> + Unpin,
 {
     let (mut writer, mut reader) = socket.split();
-    let mut session = Session::new(settings);
     let time_limit = async {
         match max_session {
             Some(limit) => tokio::time::sleep(limit).await,
@@ -161,7 +166,7 @@ where
     };
     let hard_limit = async {
         match max_session {
-            Some(limit) => tokio::time::sleep(limit + RENEWAL_GRACE).await,
+            Some(limit) => tokio::time::sleep(limit.saturating_add(RENEWAL_GRACE)).await,
             None => std::future::pending().await,
         }
     };
@@ -176,7 +181,7 @@ where
                 is_renewal_due = true;
                 Vec::new()
             }
-            () = &mut hard_limit => break SessionEnd::TimeLimit,
+            () = &mut hard_limit, if is_ready => break SessionEnd::TimeLimit,
             () = &mut ready_deadline, if !is_ready => {
                 return Err(EngineError::Connection("the service did not accept the session in time".to_owned()));
             }
@@ -209,8 +214,9 @@ where
                 })?
                 .map_err(|error| EngineError::Connection(error.to_string()))?;
         }
-        // Renewing in the middle of a reply or a batch would cut it off.
-        if is_renewal_due && !session.is_busy() {
+        // Renewing in the middle of a reply or a batch would cut it off, and a session that never
+        // became ready must hit the setup deadline instead of triggering a zero-delay reconnect.
+        if is_renewal_due && is_ready && !session.is_busy() {
             break SessionEnd::TimeLimit;
         }
     };
@@ -291,7 +297,12 @@ mod tests {
     }
 
     fn settings() -> SessionSettings {
-        SessionSettings { instructions: "test".to_owned(), voice: "marin".to_owned() }
+        SessionSettings {
+            instructions: "test".to_owned(),
+            voice: "marin".to_owned(),
+            tools: Vec::new(),
+            is_text_only: false,
+        }
     }
 
     #[tokio::test]
@@ -308,7 +319,8 @@ mod tests {
                 send: Duration::ZERO,
                 close: Duration::from_secs(5),
             };
-            let outcome = drive_session(socket, settings(), None, timeouts, &mut rx, &mut on_event).await;
+            let outcome =
+                drive_session(socket, Session::new(settings()), None, timeouts, &mut rx, &mut on_event).await;
             match outcome {
                 Err(EngineError::Connection(message)) => {
                     assert_eq!(message, "the service did not accept a message in time");
@@ -330,22 +342,34 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         drop(tx);
         let mut on_event = |_| true;
-        let end = drive_session(socket, settings(), None, timeouts, &mut rx, &mut on_event).await;
+        let end =
+            drive_session(socket, Session::new(settings()), None, timeouts, &mut rx, &mut on_event).await;
         assert_eq!(end.ok(), Some(SessionEnd::InputsClosed));
 
         let (mut socket, _) = FakeSocket::new(vec![Message::Close(None)]);
         socket.stall_close = true;
         let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut on_event = |_| true;
-        let end = drive_session(socket, settings(), None, timeouts, &mut rx, &mut on_event).await;
+        let end =
+            drive_session(socket, Session::new(settings()), None, timeouts, &mut rx, &mut on_event).await;
         assert_eq!(end.ok(), Some(SessionEnd::ServerClosed));
 
-        let (mut socket, _) = FakeSocket::new(vec![]);
+        let (mut socket, _) = FakeSocket::new(vec![
+            Message::Text(r#"{"type":"session.created"}"#.into()),
+            Message::Text(r#"{"type":"session.updated"}"#.into()),
+        ]);
         socket.stall_close = true;
         let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut on_event = |_| true;
-        let end =
-            drive_session(socket, settings(), Some(Duration::ZERO), timeouts, &mut rx, &mut on_event).await;
+        let end = drive_session(
+            socket,
+            Session::new(settings()),
+            Some(Duration::ZERO),
+            timeouts,
+            &mut rx,
+            &mut on_event,
+        )
+        .await;
         assert_eq!(end.ok(), Some(SessionEnd::TimeLimit));
     }
 
@@ -367,11 +391,79 @@ mod tests {
             send: Duration::from_secs(5),
             close: Duration::from_secs(5),
         };
-        let end = drive_session(socket, settings(), None, timeouts, &mut rx, &mut on_event).await;
+        let end =
+            drive_session(socket, Session::new(settings()), None, timeouts, &mut rx, &mut on_event).await;
         assert_eq!(end.ok(), Some(SessionEnd::ServerClosed));
         assert_eq!(events, vec![EngineEvent::Ready]);
         let sent = sent.lock().expect("sent lock");
         assert_eq!(sent.len(), 1);
         assert!(matches!(&sent[0], Message::Text(text) if text.contains("session.update")));
+    }
+
+    #[tokio::test]
+    async fn max_session_near_duration_max_does_not_overflow_renewal_grace() {
+        let (socket, _) = FakeSocket::new(vec![]);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut on_event = |_| true;
+        let timeouts = Timeouts {
+            ready: Duration::from_secs(5),
+            send: Duration::from_secs(5),
+            close: Duration::from_secs(5),
+        };
+        let drive = drive_session(
+            socket,
+            Session::new(settings()),
+            Some(Duration::MAX),
+            timeouts,
+            &mut rx,
+            &mut on_event,
+        );
+        let close_after_first_poll = async {
+            // Yield once so `drive_session` polls every `select!` branch, including `hard_limit`.
+            tokio::task::yield_now().await;
+            drop(tx);
+        };
+        let (end, ()) = tokio::join!(drive, close_after_first_poll);
+        assert_eq!(end.ok(), Some(SessionEnd::InputsClosed));
+    }
+
+    #[tokio::test]
+    async fn empty_model_is_rejected_before_connecting() {
+        let config = RealtimeConfig {
+            api_key: ApiKey::new("sk-test"),
+            model: String::new(),
+            settings: settings(),
+            max_session: None,
+        };
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run_session(config, SharedReplyMode::default(), &mut rx, &mut |_| true).await;
+        assert!(matches!(outcome, Err(EngineError::Connection(ref msg)) if msg.contains("model")));
+    }
+
+    #[tokio::test]
+    async fn time_limit_does_not_fire_before_session_is_ready() {
+        let (socket, _) = FakeSocket::new(vec![Message::Text(r#"{"type":"session.created"}"#.into())]);
+        let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut on_event = |_| true;
+        let timeouts = Timeouts {
+            ready: Duration::from_millis(40),
+            send: Duration::from_secs(5),
+            close: Duration::from_secs(5),
+        };
+        let outcome = drive_session(
+            socket,
+            Session::new(settings()),
+            Some(Duration::ZERO),
+            timeouts,
+            &mut rx,
+            &mut on_event,
+        )
+        .await;
+        match outcome {
+            Err(EngineError::Connection(message)) => {
+                assert_eq!(message, "the service did not accept the session in time");
+            }
+            other => panic!("expected setup timeout before ready, got {other:?}"),
+        }
     }
 }

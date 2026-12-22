@@ -805,6 +805,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cozy-chess"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27029a361056fc4f85ee27c02c8b3d219be061cb5ee95392541d4d5fc8aaff68"
+dependencies = [
+ "cozy-chess-types",
+]
+
+[[package]]
+name = "cozy-chess-types"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "276b4804775347af35852c80665ad23d62a9ee742a14656e7da6a7b1cee74ee9"
+
+[[package]]
 name = "cpal"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2088,6 +2103,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
+name = "matchers"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
+dependencies = [
+ "regex-automata",
+]
+
+[[package]]
 name = "maybe-rayon"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2733,6 +2757,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-vision"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bfc194758a2d5d7540b1ad283bfb9ca318ec608991892326e95b428230b2689b"
+dependencies = [
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-foundation",
+]
+
+[[package]]
+name = "objc2-web-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2e5aaab980c433cf470df9d7af96a7b46a9d892d521a2cbbb2f8a4c16751e7f"
+dependencies = [
+ "bitflags",
+ "block2",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2756,14 +2805,18 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "osd-audio",
+ "osd-board",
  "osd-capture",
+ "osd-chess",
  "osd-command",
  "osd-engine",
  "osd-input",
  "osd-inspect",
+ "osd-mcp",
  "osd-overlay",
  "secret-service",
  "security-framework",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2795,6 +2848,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "osd-board"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "block2",
+ "dispatch2",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-web-kit",
+ "osd-capture",
+ "osd-engine",
+ "serde_json",
+ "tracing",
+ "ureq",
+]
+
+[[package]]
 name = "osd-capture"
 version = "0.1.0"
 dependencies = [
@@ -2807,10 +2879,22 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "objc2-screen-capture-kit",
+ "objc2-vision",
  "pipewire",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "osd-chess"
+version = "0.1.0"
+dependencies = [
+ "cozy-chess",
+ "osd-engine",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -2843,6 +2927,7 @@ dependencies = [
  "core-foundation",
  "core-graphics",
  "evdev",
+ "futures-util",
  "osd-command",
  "thiserror 2.0.21",
  "tokio",
@@ -2859,6 +2944,14 @@ dependencies = [
  "objc2-application-services",
  "objc2-core-foundation",
  "objc2-foundation",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "osd-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -3925,10 +4018,14 @@ version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
+ "matchers",
  "nu-ansi-term",
+ "once_cell",
+ "regex-automata",
  "sharded-slab",
  "smallvec",
  "thread_local",
+ "tracing",
  "tracing-core",
  "tracing-log",
 ]

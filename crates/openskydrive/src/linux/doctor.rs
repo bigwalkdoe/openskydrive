@@ -47,7 +47,7 @@ pub fn report() -> anyhow::Result<()> {
 
     // Input portal: can the RemoteDesktop sink open?
     let centre = ScreenPoint { x: 640.0, y: 360.0 };
-    let portal_input = LinuxEventSink::new(centre).is_ok();
+    let portal_input = LinuxEventSink::new(centre, (1280, 720)).is_ok();
     writeln!(out, "Input portal (RemoteDesktop): {}", if portal_input { "available" } else { "missing" })?;
     if !portal_input {
         writeln!(out, "  The input portal is not available; the portal backend cannot carry out commands.")?;
@@ -109,8 +109,13 @@ mod tests {
     fn fallback_path_uses_xdg_config_home() {
         let expected =
             std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| {
-                std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config")).unwrap()
+                std::env::var_os("HOME")
+                    .map(|home| std::path::PathBuf::from(home).join(".config"))
+                    .expect("HOME is set when XDG_CONFIG_HOME is unset")
             });
-        assert_eq!(key_store_fallback_path().unwrap(), expected.join("openskydrive/openai-api-key"));
+        assert_eq!(
+            key_store_fallback_path().expect("fallback path should exist"),
+            expected.join("openskydrive/openai-api-key")
+        );
     }
 }

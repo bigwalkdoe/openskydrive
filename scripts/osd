@@ -81,7 +81,7 @@ else
         environment+=("RUST_LOG=$RUST_LOG")
     fi
 
-    "${environment[@]+"${environment[@]}"}" "$binary" --working-dir "$PWD" --launch-id "$launch_id" "$@" \
+    env "${environment[@]+"${environment[@]}"}" "$binary" --working-dir "$PWD" --launch-id "$launch_id" "$@" \
         > "$work/out" 2> "$work/err" &
     wait $! || true
 fi

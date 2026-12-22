@@ -31,15 +31,28 @@ struct SessionLog {
 /// `$XDG_STATE_HOME/openskydrive` (or `~/.local/state/openskydrive`).
 #[cfg(target_os = "macos")]
 pub fn directory() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| Path::new(&home).join("Library/Logs/OpenSkyDrive"))
+    directory_in(std::env::var_os("HOME").as_deref())
+}
+
+#[cfg(target_os = "macos")]
+fn directory_in(home: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    home.map(Path::new).filter(|home| home.is_absolute()).map(|home| home.join("Library/Logs/OpenSkyDrive"))
+}
+
+#[cfg(target_os = "linux")]
+fn directory_from(
+    xdg_state_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let base = xdg_state_home
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| PathBuf::from(home).join(".local/state")));
+    base.map(|base| base.join("openskydrive"))
 }
 
 #[cfg(target_os = "linux")]
 pub fn directory() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")));
-    base.map(|base| base.join("openskydrive"))
+    directory_from(std::env::var_os("XDG_STATE_HOME").as_deref(), std::env::var_os("HOME").as_deref())
 }
 
 /// Starts this session's file and removes the oldest files beyond the limit. Returns the
@@ -51,9 +64,7 @@ pub fn start() -> std::io::Result<PathBuf> {
     let directory = directory().ok_or_else(|| std::io::Error::other("the home folder is unknown"))?;
     std::fs::create_dir_all(&directory)?;
     let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
-    let name = format!("{PREFIX}{}{SUFFIX}", utc_stamp(seconds));
-    let path = directory.join(&name);
-    let file = open_private(&path)?;
+    let (name, path, file) = create_log_in(&directory, seconds)?;
     prune(&directory, &name, FILES_KEPT);
     // Set once per process; a second call keeps writing to the first file.
     let _ = CURRENT.set(SessionLog { file: Mutex::new(file), started: Instant::now() });
@@ -86,10 +97,32 @@ pub fn session_files(directory: &Path) -> Vec<String> {
     names
 }
 
-/// Creates the file readable by its owner only: it holds what was said in the session.
+/// Creates a new file readable by its owner only: it holds what was said in the session.
+/// `create_new` refuses to follow a symlink or reuse a file, so a planted path cannot
+/// redirect the log.
 fn open_private(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new().create(true).append(true).mode(0o600).open(path)
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+/// Creates a unique session file for `seconds` in `directory`, adding a suffix when a file
+/// for that second already exists.
+fn create_log_in(directory: &Path, seconds: u64) -> std::io::Result<(String, PathBuf, File)> {
+    let stamp = utc_stamp(seconds);
+    for attempt in 0..1000_u32 {
+        let name = if attempt == 0 {
+            format!("{PREFIX}{stamp}{SUFFIX}")
+        } else {
+            format!("{PREFIX}{stamp}_{attempt:03}{SUFFIX}")
+        };
+        let path = directory.join(&name);
+        match open_private(&path) {
+            Ok(file) => return Ok((name, path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many session logs in one second"))
 }
 
 /// Of `names` sorted newest first, the ones beyond the newest `keep`.
@@ -302,23 +335,113 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn empty_or_relative_home_never_returns_a_log_directory() {
+        use std::ffi::OsStr;
+        assert_eq!(directory_in(None), None);
+        for home in ["", ".", "relative/home"] {
+            assert_eq!(directory_in(Some(OsStr::new(home))), None, "{home:?}");
+        }
+        assert_eq!(
+            directory_in(Some(OsStr::new("/Users/example"))),
+            Some(PathBuf::from("/Users/example/Library/Logs/OpenSkyDrive"))
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn xdg_state_home_gives_the_openskydrive_directory() {
-        let expected = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")).unwrap()
-        });
-        assert_eq!(directory().unwrap(), expected.join("openskydrive"));
+        use std::ffi::OsStr;
+        assert_eq!(
+            directory_from(Some(OsStr::new("/xdg/state")), Some(OsStr::new("/home/someone"))),
+            Some(PathBuf::from("/xdg/state/openskydrive"))
+        );
+        assert_eq!(
+            directory_from(None, Some(OsStr::new("/home/someone"))),
+            Some(PathBuf::from("/home/someone/.local/state/openskydrive"))
+        );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn no_xdg_state_home_falls_back_to_local_state() {
-        let home = std::env::var_os("HOME").unwrap();
-        let expected = PathBuf::from(&home).join(".local/state/openskydrive");
-        unsafe {
-            std::env::remove_var("XDG_STATE_HOME");
+        use std::ffi::OsStr;
+        assert_eq!(
+            directory_from(None, Some(OsStr::new("/home/someone"))),
+            Some(PathBuf::from("/home/someone/.local/state/openskydrive"))
+        );
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("osd-session-log-{label}-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
         }
-        assert_eq!(directory().unwrap(), expected);
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn create_log_in_skips_symlinks_sets_0600_and_orders_collisions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("unique");
+        let seconds = 1_797_379_199;
+        let stamp = utc_stamp(seconds);
+
+        let target = dir.0.join("target.txt");
+        std::fs::write(&target, b"keep").expect("write target");
+        let symlink_path = dir.0.join(format!("{PREFIX}{stamp}{SUFFIX}"));
+        std::os::unix::fs::symlink(&target, &symlink_path).expect("create symlink");
+
+        let (first_name, first_path, mut first_file) =
+            create_log_in(&dir.0, seconds).expect("create first log");
+        assert_eq!(first_name, format!("{PREFIX}{stamp}_001{SUFFIX}"));
+        assert_eq!(first_path, dir.0.join(&first_name));
+        first_file.write_all(b"secret").expect("write first log");
+        assert_eq!(std::fs::read(&target).expect("read target"), b"keep");
+        let mode = first_file.metadata().expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let (second_name, second_path, _) = create_log_in(&dir.0, seconds).expect("create second log");
+        assert_eq!(second_name, format!("{PREFIX}{stamp}_002{SUFFIX}"));
+        assert_eq!(second_path, dir.0.join(&second_name));
+
+        assert_eq!(
+            session_files(&dir.0),
+            vec![
+                format!("{PREFIX}{stamp}_002{SUFFIX}"),
+                format!("{PREFIX}{stamp}_001{SUFFIX}"),
+                format!("{PREFIX}{stamp}{SUFFIX}"),
+            ]
+        );
+
+        prune(&dir.0, &second_name, 2);
+        assert_eq!(
+            session_files(&dir.0),
+            vec![format!("{PREFIX}{stamp}_002{SUFFIX}"), format!("{PREFIX}{stamp}_001{SUFFIX}")]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directory_reads_the_environment() {
+        // Does not mutate the process environment, so it cannot race other tests.
+        if std::env::var_os("XDG_STATE_HOME").is_none() && std::env::var_os("HOME").is_none() {
+            return;
+        }
+        assert!(directory().expect("HOME or XDG_STATE_HOME is set").ends_with("openskydrive"));
     }
 }

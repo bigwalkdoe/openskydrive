@@ -77,6 +77,11 @@ impl<S: EventSink> Executor<S> {
         &self.sink
     }
 
+    /// The sink events are posted to, for callers that need to configure it.
+    pub fn sink_mut(&mut self) -> &mut S {
+        &mut self.sink
+    }
+
     /// A flag that stops execution when set: waits end early and further commands return
     /// [`InputError::Cancelled`]. [`Executor::release_all`] still works after cancelling.
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
@@ -100,6 +105,11 @@ impl<S: EventSink> Executor<S> {
     /// True while any key, modifier or mouse button is held.
     pub fn is_holding(&self) -> bool {
         self.held_button.is_some() || !self.held_modifiers.is_empty() || !self.held_keys.is_empty()
+    }
+
+    /// The modifiers held down by `hold`, which every press is sent with.
+    pub fn held_modifiers(&self) -> Modifiers {
+        self.held_modifiers
     }
 
     /// True while a mouse button is held, so that a move is a drag.
@@ -145,14 +155,19 @@ impl<S: EventSink> Executor<S> {
             Command::Hotkey(name) => self.hotkey(name),
             Command::Sleep { milliseconds } => {
                 self.pause(Duration::from_millis(*milliseconds));
-                Ok(())
+                self.check_cancelled()
             }
             Command::Open(_)
+            | Command::OpenAddress(_)
+            | Command::Element { .. }
+            | Command::Wait { .. }
             | Command::Window(_)
             | Command::Find(_)
             | Command::Aimed { .. }
             | Command::Zoom(_)
             | Command::Inspect
+            | Command::Read
+            | Command::Grid { .. }
             | Command::Stop
             | Command::Draw(_)
             | Command::Clear { .. } => Err(InputError::NotInput),
@@ -1426,5 +1441,13 @@ mod tests {
                 "{command}: unexpected button press after cancel"
             );
         }
+    }
+
+    #[test]
+    fn cancelling_during_sleep_returns_cancelled_early() {
+        let mut executor = cancelling_executor(0);
+        let result = executor.execute(&parse_line("sleep 200").expect("valid"));
+        assert_eq!(result, Err(InputError::Cancelled));
+        assert_eq!(executor.sink().inner.paused, PAUSE_SLICE);
     }
 }

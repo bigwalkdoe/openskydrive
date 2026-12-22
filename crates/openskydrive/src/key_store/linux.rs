@@ -12,8 +12,10 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
+
+#[allow(unused_imports)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Keychain service of the app's own item (ignored on Linux, logged once).
 pub const SERVICE: &str = "dev.openskydrive.app";
@@ -30,12 +32,20 @@ const FOLDER: &str = "openskydrive";
 /// The fallback file name.
 const FILE_NAME: &str = "openai-api-key";
 
+/// Returns the config directory for the key store from explicit environment values,
+/// or `None` when the home folder is unknown.
+fn config_dir_from(
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let base =
+        xdg_config_home.map(PathBuf::from).or_else(|| home.map(|home| PathBuf::from(home).join(".config")));
+    base.map(|base| base.join(FOLDER))
+}
+
 /// Returns the config directory for the key store, or `None` when the home folder is unknown.
 fn config_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-    base.map(|base| base.join(FOLDER))
+    config_dir_from(std::env::var_os("XDG_CONFIG_HOME").as_deref(), std::env::var_os("HOME").as_deref())
 }
 
 /// Returns the fallback file path, or `None` when the home folder is unknown.
@@ -51,13 +61,14 @@ fn fallback_path() -> Option<PathBuf> {
 /// # Errors
 /// Returns an error when the file fallback cannot be written.
 pub fn store(key: &str) -> Result<(), String> {
-    // Try Secret Service first.
-    if let Err(error) = store_secret_service(key) {
-        tracing::warn!(%error, "the Secret Service could not store the API key; using the file fallback");
+    match store_secret_service(key) {
+        // The keyring keeps it, so nothing is written in clear text.
+        Ok(()) => Ok(()),
+        Err(error) => {
+            tracing::warn!(%error, "the Secret Service could not store the API key; using the file fallback");
+            store_file(key).map_err(|error| format!("could not write the API key: {error}"))
+        }
     }
-
-    // Always write the file fallback so `load` can read it without the Secret Service.
-    store_file(key).map_err(|error| format!("could not write the API key: {error}"))
 }
 
 /// The stored key, or `None` when there is none or it cannot be read.
@@ -121,6 +132,13 @@ fn ensure_config_dir() -> Result<PathBuf, String> {
 /// Writes `key` to a mode-0600 file under the config directory.
 fn store_file(key: &str) -> Result<(), String> {
     let dir = ensure_config_dir()?;
+    store_file_in(&dir, key)
+}
+
+/// Writes `key` to a mode-0600 file in `dir`. The mode is set after writing too, since
+/// `mode` only applies when the file is created: an existing file may be more open.
+fn store_file_in(dir: &std::path::Path, key: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(FILE_NAME);
     let mut file = OpenOptions::new()
         .create(true)
@@ -131,6 +149,8 @@ fn store_file(key: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     use std::io::Write;
     file.write_all(key.as_bytes()).map_err(|error| error.to_string())?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -139,7 +159,12 @@ fn load_file() -> Result<Option<String>, String> {
     let Some(path) = fallback_path() else {
         return Ok(None);
     };
-    let mut file = match File::open(&path) {
+    load_file_at(&path)
+}
+
+/// Reads the key from the file at `path`.
+fn load_file_at(path: &std::path::Path) -> Result<Option<String>, String> {
+    let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
@@ -155,34 +180,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_path_uses_xdg_config_home() {
-        let expected = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")).unwrap()
-        });
-        assert_eq!(fallback_path().unwrap(), expected.join("openskydrive/openai-api-key"));
+    fn the_config_dir_prefers_xdg_config_home() {
+        // Pure: explicit values, never the process environment.
+        let xdg = std::ffi::OsStr::new("/xdg");
+        let home = std::ffi::OsStr::new("/home/someone");
+        assert_eq!(config_dir_from(Some(xdg), Some(home)), Some(PathBuf::from("/xdg/openskydrive")));
+        assert_eq!(
+            config_dir_from(None, Some(home)),
+            Some(PathBuf::from("/home/someone/.config/openskydrive"))
+        );
+        assert_eq!(config_dir_from(None, None), None);
     }
 
     #[test]
     fn store_and_load_file_round_trip() {
+        // A temporary directory, never the real config: nothing global is changed.
         let dir = std::env::temp_dir().join(format!("osd-key-store-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(FILE_NAME);
 
-        // Override the fallback path by pointing HOME at the temp dir.
-        let home = std::env::var_os("HOME").unwrap();
-        unsafe {
-            std::env::set_var("HOME", &dir);
-        }
-        let path = fallback_path().unwrap();
+        assert!(load_file_at(&path).expect("load file should succeed").is_none(), "no key stored yet");
+        store_file_in(&dir, "test-key-123").expect("store file key");
+        assert_eq!(load_file_at(&path).expect("load file should succeed"), Some("test-key-123".to_owned()));
+        assert_eq!(
+            std::fs::metadata(&path).expect("metadata should succeed").permissions().mode() & 0o777,
+            0o600
+        );
 
-        assert!(load_file().unwrap().is_none(), "no key stored yet");
-        store_file("test-key-123").expect("store file key");
-        assert_eq!(load_file().unwrap(), Some("test-key-123".to_owned()));
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        // An existing file with looser permissions is tightened, not left open.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        store_file_in(&dir, "test-key-456").expect("store file key again");
+        assert_eq!(
+            std::fs::metadata(&path).expect("metadata should succeed").permissions().mode() & 0o777,
+            0o600
+        );
 
-        unsafe {
-            std::env::set_var("HOME", &home);
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

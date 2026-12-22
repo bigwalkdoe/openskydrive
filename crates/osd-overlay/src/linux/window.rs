@@ -53,9 +53,10 @@ impl OverlayWindow {
         let height = geometry.height() as f64;
         let scale = points_per_pixel;
 
-        let app = gtk::Application::builder().build();
+        // A plain toplevel is enough for a click-through layer-shell surface:
+        // a GtkApplication would have to be registered and run, and the window
+        // must not be added before that startup signal.
         let window = Window::new();
-        window.set_application(Some(&app));
 
         // Layer-shell: fullscreen overlay, no keyboard, no exclusive zone.
         window.init_layer_shell();
