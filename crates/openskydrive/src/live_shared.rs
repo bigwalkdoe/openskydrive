@@ -228,6 +228,26 @@ impl Drop for ExecutingGuard<'_> {
     }
 }
 
+/// Platform pieces the shared session code needs.
+pub(crate) trait SessionHooks {
+    /// Whether the process is shutting down.
+    fn is_shutting_down() -> &'static AtomicBool;
+    /// Ends the process after a fatal session failure.
+    fn exit_on_failure(reason: &str) -> !;
+    /// Refuses a risky action when a protected app is frontmost (or unknown on Linux).
+    fn refuse_protected_app() -> Result<(), String>;
+    /// The frontmost app's name when it holds secrets; its windows must not be captured.
+    fn protected_frontmost_app() -> Option<String> {
+        None
+    }
+    /// Ends the session if the main display changed since it was set up.
+    fn exit_if_display_changed<S: EventSink>(
+        _geometry: &PictureGeometry,
+        _executor: &Arc<Mutex<Executor<S>>>,
+    ) {
+    }
+}
+
 /// What `find` needs to ask a vision model where things are.
 pub(crate) struct Locator {
     pub api_key: osd_engine::realtime::ApiKey,
@@ -244,7 +264,7 @@ pub(crate) struct Locator {
 }
 
 /// Executes commands and takes pictures, one thing at a time.
-pub(crate) struct Worker<S: EventSink + Send + 'static> {
+pub(crate) struct Worker<S: EventSink + Send + 'static, H: SessionHooks> {
     pub locator: Option<Locator>,
     pub geometry: PictureGeometry,
     pub executor: Arc<Mutex<Executor<S>>>,
@@ -273,6 +293,8 @@ pub(crate) struct Worker<S: EventSink + Send + 'static> {
     /// The last chess move whose reply was not seen in time, to look for it at the next call.
     #[cfg(target_os = "macos")]
     pub chess_watch: std::cell::RefCell<Option<ChessWatch>>,
+    // A function pointer, so the worker stays `Send` whatever the hooks hold.
+    pub _hooks: std::marker::PhantomData<fn() -> H>,
 }
 
 /// How much the cursor's sound level must change before it is drawn again.

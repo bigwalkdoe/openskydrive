@@ -321,6 +321,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         picture_width: options.picture_width,
         locator,
         toolbox: toolbox.map(std::cell::RefCell::new),
+        _hooks: std::marker::PhantomData,
     };
     std::thread::spawn(move || worker.run(work_queue));
     spawn_screen_watch(options.watch_seconds, Arc::clone(&shared), Arc::clone(&is_ready), work.clone());
@@ -497,6 +498,21 @@ impl Conductor {
 
 }
 
+/// The Linux platform hooks: no protected-app detection, so risky actions are refused.
+struct LinuxHooks;
+
+impl crate::live_shared::SessionHooks for LinuxHooks {
+    fn is_shutting_down() -> &'static AtomicBool {
+        &IS_SHUTTING_DOWN
+    }
+    fn exit_on_failure(reason: &str) -> ! {
+        crate::live_linux::exit_on_failure(reason)
+    }
+    fn refuse_protected_app() -> Result<(), String> {
+        crate::live_linux::refuse_protected_app()
+    }
+}
+
 /// Refuses a key chord that is risky by itself (sending, deleting and so on): Linux has
 /// no confirmation UI, so these fail closed instead of running unapproved. Plain Return
 /// and Space are left alone: the focused control cannot be read on Linux, and refusing
@@ -544,7 +560,7 @@ fn unconfirmed_risk(
     }
 }
 
-impl Worker<SessionSink> {
+impl Worker<SessionSink, LinuxHooks> {
     fn run(self, queue: mpsc::Receiver<Work>) {
         let mut capturer: Option<ScreenCapturer> = None;
         let mut detector = ChangeDetector::default();

@@ -399,6 +399,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         toolbox: toolbox.map(std::cell::RefCell::new),
         chess,
         chess_watch: std::cell::RefCell::default(),
+        _hooks: std::marker::PhantomData,
     };
     std::thread::spawn(move || worker.run(work_queue));
     if let Some(phrase) = wake_phrase {
@@ -793,6 +794,24 @@ fn grid_note(name: &str, grid: &osd_command::grid::Grid) -> String {
 /// The longest a web page opened by `open URL` is given to settle before the line ends.
 const OPEN_ADDRESS_WAIT: Duration = Duration::from_millis(5000);
 
+/// The macOS platform hooks.
+struct MacHooks;
+
+impl crate::live_shared::SessionHooks for MacHooks {
+    fn is_shutting_down() -> &'static AtomicBool {
+        &IS_SHUTTING_DOWN
+    }
+    fn exit_on_failure(reason: &str) -> ! {
+        crate::live::exit_on_failure(reason)
+    }
+    fn refuse_protected_app() -> Result<(), String> {
+        crate::live::refuse_protected_app()
+    }
+    fn protected_frontmost_app() -> Option<String> {
+        crate::live::protected_frontmost_app()
+    }
+}
+
 /// The name of the frontmost app when it is one that holds secrets.
 fn protected_frontmost_app() -> Option<String> {
     osd_inspect::macos::frontmost_app()
@@ -996,7 +1015,7 @@ pub(crate) struct ChessWatch {
     before: osd_chess::board_watch::BoardView,
 }
 
-impl Worker<CgSink> {
+impl Worker<CgSink, MacHooks> {
     fn run(self, queue: mpsc::Receiver<Work>) {
         let mut capturer: Option<ScreenCapturer> = None;
         let mut detector = ChangeDetector::default();
