@@ -14,9 +14,10 @@ use glib::MainContext;
 use gtk4 as gtk;
 use osd_command::{Command, Point};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// How long to wait for the main thread to render a snapshot.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -210,13 +211,46 @@ mod confirm;
 mod cursor_layer;
 mod window;
 
-/// Runs the GTK main loop on this thread until the process exits. The overlay and the
-/// confirm chip draw and take clicks on it, so the app's main thread runs it.
+static MAIN_LOOP: OnceLock<Mutex<Option<Arc<glib::MainLoop>>>> = OnceLock::new();
+static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Asks the GTK main loop to stop and records the exit code to use when it does.
+/// Safe to call from any thread; the loop is quit on its own thread.
+pub fn request_shutdown(code: i32) {
+    EXIT_CODE.store(code, Ordering::SeqCst);
+    let context = MainContext::default();
+    context.invoke(|| {
+        if let Some(loop_) =
+            MAIN_LOOP.get().and_then(|cell| cell.lock().ok()).as_mut().and_then(|slot| slot.take())
+        {
+            loop_.quit();
+        }
+    });
+}
+
+/// Blocks up to `timeout` until [`request_shutdown`] has stopped the GTK loop.
+pub fn wait_shutdown_timeout(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !SHUTDOWN_DONE.load(Ordering::SeqCst) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// Runs the GTK main loop on this thread until a failure shuts it down, then exits
+/// with the recorded code. Without a shutdown it never returns.
 pub fn run_event_loop() -> ! {
     let context = MainContext::default();
-    let main_loop = glib::MainLoop::new(Some(&context), false);
+    let main_loop = Arc::new(glib::MainLoop::new(Some(&context), false));
+    *MAIN_LOOP.get_or_init(|| Mutex::new(None)).lock().expect("main loop mutex poisoned") =
+        Some(Arc::clone(&main_loop));
     main_loop.run();
-    std::process::exit(0)
+    SHUTDOWN_DONE.store(true, Ordering::SeqCst);
+    std::process::exit(EXIT_CODE.load(Ordering::SeqCst))
 }
 
 /// Converts picture pixels (origin top-left) to overlay surface pixels (origin bottom-left).

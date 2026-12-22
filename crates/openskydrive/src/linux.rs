@@ -91,7 +91,12 @@ fn run_session(options: crate::RunOptions) -> anyhow::Result<()> {
         if let Err(error) = lock(&worker_executor).release_all() {
             tracing::error!(%error, "could not release held input");
         }
-        std::process::exit(if succeeded { 0 } else { 1 });
+        // Stop the GTK loop before exiting, so the overlay is not redrawn while
+        // the process tears down; the main thread exits with the same code.
+        let code = if succeeded { 0 } else { 1 };
+        osd_overlay::request_shutdown(code);
+        let _ = osd_overlay::wait_shutdown_timeout(Duration::from_secs(2));
+        std::process::exit(code);
     });
 
     // The main thread runs the GTK loop: the overlay and the confirm chip draw

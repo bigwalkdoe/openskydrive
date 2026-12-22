@@ -25,7 +25,7 @@ pub use scene::{Scene, SceneChange, ShapeKey};
 pub use handle::{OverlayHandle, install};
 
 #[cfg(target_os = "linux")]
-pub use linux::{OverlayHandle, install, run_event_loop};
+pub use linux::{OverlayHandle, install, request_shutdown, run_event_loop, wait_shutdown_timeout};
 
 #[cfg(target_os = "macos")]
 mod handle {

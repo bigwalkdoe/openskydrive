@@ -119,10 +119,15 @@ pub fn run(options: StartOptions) -> anyhow::Result<()> {
     run_with_key(options, api_key)
 }
 
-/// Ends the process at once after a failure that ends the session.
+/// Ends the process after a failure that ends the session, but only after the GTK
+/// loop has stopped. Exiting from a worker thread while the overlay redraws can
+/// race the Cairo/GLib teardown and crash the main thread, so the loop is asked
+/// to quit on its own thread and we wait for it before exiting.
 fn exit_on_failure(reason: &str) -> ! {
     session_log::record("error", reason);
     tracing::error!(reason, "session failed");
+    osd_overlay::request_shutdown(1);
+    let _ = osd_overlay::wait_shutdown_timeout(Duration::from_secs(2));
     std::process::exit(1)
 }
 
