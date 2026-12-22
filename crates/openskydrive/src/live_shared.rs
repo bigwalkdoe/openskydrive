@@ -5,12 +5,15 @@
 //! differs stays in the entry files, and the few enum variants only one platform has are
 //! gated by `cfg`.
 
+use osd_audio::Playback;
 use osd_command::{Command, MoveTarget, Point};
 #[cfg(target_os = "macos")]
 use osd_engine::reply_mode::SharedReplyMode;
 use osd_engine::task_desk::TaskDesk;
 use osd_engine::{EngineEvent, EngineInput};
 use osd_input::{EventSink, Executor};
+use osd_overlay::cursor::Signals as MoodSignals;
+use osd_overlay::{Mood, OverlayHandle};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
@@ -207,6 +210,55 @@ impl Drop for ExecutingGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
+}
+
+/// How much the cursor's sound level must change before it is drawn again.
+#[cfg(target_os = "macos")]
+const LEVEL_STEP: f64 = 0.02;
+
+/// Keeps the cursor showing what the assistant is doing, at `interval` between looks.
+pub(crate) fn spawn_cursor_mood(
+    overlay: OverlayHandle,
+    shared: Arc<Shared>,
+    playback: Option<Playback>,
+    interval: Duration,
+) {
+    std::thread::spawn(move || {
+        let mut shown = Mood::default();
+        // The cursor's sound level, and what was last sent to it.
+        #[cfg(target_os = "macos")]
+        let (mut level, mut sent_level) = (0.0, 0.0);
+        loop {
+            std::thread::sleep(interval);
+            let mood = Mood::from_signals(MoodSignals {
+                is_person_heard: shared.is_person_speaking.load(Ordering::SeqCst)
+                    || shared.is_held.load(Ordering::SeqCst),
+                is_looking: shared.is_looking.load(Ordering::SeqCst),
+                is_acting: shared.is_executing.load(Ordering::SeqCst),
+                is_speaking: playback.as_ref().is_some_and(Playback::is_active),
+                is_thinking: shared.is_replying.load(Ordering::SeqCst)
+                    || shared.is_reply_expected.load(Ordering::SeqCst),
+            });
+            if mood != shown {
+                shown = mood;
+                overlay.set_cursor_mood(mood);
+            }
+            // Only macOS draws the cursor's level, from the microphone or the speech.
+            #[cfg(target_os = "macos")]
+            {
+                let heard = match mood {
+                    Mood::Listening => f32::from_bits(shared.microphone_level.load(Ordering::Relaxed)),
+                    Mood::Speaking => playback.as_ref().map_or(0.0, Playback::level),
+                    _ => 0.0,
+                };
+                level = osd_overlay::cursor::follow_level(level, f64::from(heard));
+                if (level - sent_level).abs() >= LEVEL_STEP || (level == 0.0 && sent_level != 0.0) {
+                    sent_level = level;
+                    overlay.set_cursor_level(level);
+                }
+            }
+        }
+    });
 }
 
 /// Asks the worker at regular intervals to check whether the screen changed.

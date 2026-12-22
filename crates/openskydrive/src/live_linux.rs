@@ -15,7 +15,7 @@ use crate::gate;
 use crate::live_shared::{
     CONFIRM_WAIT, ExecutingGuard, HEALTHY_CONNECTION, MAX_PLAYBACK_WAIT, MAX_REFUSALS, SETTLE,
     SETTLE_POLL, Shared, Signal, WORDS_TIMEOUT, Work, cursor_target, lock, print_line, release,
-    spawn_screen_watch,
+    spawn_cursor_mood, spawn_screen_watch,
 };
 use crate::session_log;
 use anyhow::Context;
@@ -260,7 +260,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         Some(start_audio(&shared, Arc::clone(&is_ready), !options.no_echo_cancellation)?)
     };
     let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
-    spawn_cursor_mood(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback));
+    spawn_cursor_mood(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback), MOOD_INTERVAL);
 
     let locator = (!options.locator_model.trim().is_empty()).then(|| Locator {
         api_key: api_key.clone(),
@@ -416,30 +416,6 @@ fn start_audio(
 
 /// How often the cursor's mood is brought up to date.
 const MOOD_INTERVAL: Duration = Duration::from_millis(60);
-
-/// Keeps the cursor showing what the assistant is doing: listening as soon as the person is
-/// heard, otherwise looking, acting, speaking, thinking or idle.
-fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Option<osd_audio::Playback>) {
-    std::thread::spawn(move || {
-        let mut shown = Mood::default();
-        loop {
-            std::thread::sleep(MOOD_INTERVAL);
-            let mood = Mood::from_signals(MoodSignals {
-                is_person_heard: shared.is_person_speaking.load(Ordering::SeqCst)
-                    || shared.is_held.load(Ordering::SeqCst),
-                is_looking: shared.is_looking.load(Ordering::SeqCst),
-                is_acting: shared.is_executing.load(Ordering::SeqCst),
-                is_speaking: playback.as_ref().is_some_and(osd_audio::Playback::is_active),
-                is_thinking: shared.is_replying.load(Ordering::SeqCst)
-                    || shared.is_reply_expected.load(Ordering::SeqCst),
-            });
-            if mood != shown {
-                shown = mood;
-                overlay.set_cursor_mood(mood);
-            }
-        }
-    });
-}
 
 /// Runs the connection on its own thread. When a session ends by itself (the service's
 /// time limit, a dropped network) a new one is started on the same channels; the process

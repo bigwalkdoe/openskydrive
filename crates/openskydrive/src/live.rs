@@ -20,7 +20,7 @@ use crate::reply_setting;
 use crate::live_shared::{
     CONFIRM_WAIT, ExecutingGuard, HEALTHY_CONNECTION, MAX_PLAYBACK_WAIT, MAX_REFUSALS, SETTLE,
     SETTLE_POLL, Shared, Signal, WORDS_TIMEOUT, Work, cursor_target, print_line, release,
-    spawn_screen_watch,
+    spawn_cursor_mood, spawn_screen_watch,
 };
 use crate::runner::{self, IS_SHUTTING_DOWN, SharedExecutor, lock};
 use crate::session_log;
@@ -41,8 +41,7 @@ use osd_engine::task_desk::{Nudge, TaskDesk};
 use osd_engine::{EngineEvent, EngineInput, SAMPLE_RATE, instructions};
 use osd_input::macos::{CgSink, main_display_geometry, monitor_keys};
 use osd_input::{Executor, ExecutorConfig, PersonKey, PictureGeometry};
-use osd_overlay::cursor::Signals as MoodSignals;
-use osd_overlay::{Mood, OverlayHandle};
+use osd_overlay::OverlayHandle;
 use std::collections::HashMap;
 use std::io::Write;
 use std::process::Command as Process;
@@ -316,7 +315,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         Some(start_audio(&shared, Arc::clone(&is_ready), !options.no_echo_cancellation, microphone_route)?)
     };
     let playback = audio.as_ref().map(osd_audio::AudioIo::playback);
-    spawn_cursor_mood(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback));
+    spawn_cursor_mood(overlay, Arc::clone(&shared), audio.as_ref().map(osd_audio::AudioIo::playback), MOOD_INTERVAL);
     spawn_task_hud(overlay, Arc::clone(&shared));
     let captions = spawn_reply_captions(overlay, f64::from(width), f64::from(height));
 
@@ -689,44 +688,6 @@ fn start_key_monitor(
 /// How often the cursor's mood and voice level are brought up to date: about 30 times a
 /// second, so the level moves with the syllables.
 const MOOD_INTERVAL: Duration = Duration::from_millis(33);
-/// The smallest change of level worth sending to the overlay.
-const LEVEL_STEP: f64 = 0.02;
-
-/// Keeps the cursor showing what the assistant is doing: listening as soon as the person is
-/// heard, otherwise looking, acting, speaking, thinking or idle.
-fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Option<osd_audio::Playback>) {
-    std::thread::spawn(move || {
-        let mut shown = Mood::default();
-        let (mut level, mut sent_level) = (0.0, 0.0);
-        loop {
-            std::thread::sleep(MOOD_INTERVAL);
-            let mood = Mood::from_signals(MoodSignals {
-                is_person_heard: shared.is_person_speaking.load(Ordering::SeqCst)
-                    || shared.is_held.load(Ordering::SeqCst),
-                is_looking: shared.is_looking.load(Ordering::SeqCst),
-                is_acting: shared.is_executing.load(Ordering::SeqCst),
-                is_speaking: playback.as_ref().is_some_and(osd_audio::Playback::is_active),
-                is_thinking: shared.is_replying.load(Ordering::SeqCst)
-                    || shared.is_reply_expected.load(Ordering::SeqCst),
-            });
-            if mood != shown {
-                shown = mood;
-                overlay.set_cursor_mood(mood);
-            }
-            let heard = match mood {
-                Mood::Listening => f32::from_bits(shared.microphone_level.load(Ordering::Relaxed)),
-                Mood::Speaking => playback.as_ref().map_or(0.0, osd_audio::Playback::level),
-                _ => 0.0,
-            };
-            level = osd_overlay::cursor::follow_level(level, f64::from(heard));
-            if (level - sent_level).abs() >= LEVEL_STEP || (level == 0.0 && sent_level != 0.0) {
-                sent_level = level;
-                overlay.set_cursor_level(level);
-            }
-        }
-    });
-}
-
 /// How long `fill #N` waits for the clicked field to report the typing focus.
 const FOCUS_WAIT: Duration = Duration::from_millis(600);
 
