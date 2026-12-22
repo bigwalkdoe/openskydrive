@@ -141,6 +141,8 @@ const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
 const WORDS_TIMEOUT: Duration = Duration::from_secs(3);
 /// Longest wait for queued speech to finish playing before `--exit-when-idle` exits.
 const MAX_PLAYBACK_WAIT: Duration = Duration::from_secs(120);
+/// How long the person has to approve a risky step on the confirm chip.
+const CONFIRM_WAIT: Duration = Duration::from_secs(15);
 
 /// Work for the worker thread. `turn` is the turn the work belongs to.
 enum Work {
@@ -459,10 +461,9 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
             }
         });
     }
-    // The main thread waits for the session to end.
-    loop {
-        std::thread::park();
-    }
+    // The main thread runs the GTK loop: the overlay and the confirm chip draw and take
+    // clicks on it. It never returns.
+    osd_overlay::run_event_loop();
 }
 
 /// Reads the API key. The environment comes first. With the default item names, the key
@@ -1113,6 +1114,34 @@ fn refuse_risky_keys(command: &Command, held: Modifiers) -> Result<(), String> {
     }
 }
 
+/// The risk a command may carry, when it cannot be ruled out on Linux. There is no
+/// accessibility API to read the control under the pointer or the one focused, so any
+/// step that could activate a control is treated as unread and asked about; only steps
+/// that activate nothing, or whose risk is known from the key combination, are classified.
+fn unconfirmed_risk(
+    command: &Command,
+    held: Modifiers,
+) -> Option<crate::risk::Risk> {
+    use crate::risk::Risk;
+    let for_chord = |chord: &osd_command::KeyChord| {
+        crate::risk::risk_in_keys(chord, held)
+            .or_else(|| crate::risk::is_activating_key(chord, held).then_some(Risk::Unread))
+    };
+    match command {
+        // Moving and drawing activate nothing.
+        Command::Move { .. } | Command::Zoom(_) | Command::Stop | Command::Release => None,
+        Command::Press(chord) => for_chord(chord),
+        Command::Keys { chords, .. } => chords.iter().find_map(for_chord),
+        Command::Hold(osd_command::HoldTarget::Key(chord)) => for_chord(chord),
+        // A held button over any control clicks it however the hold ends.
+        Command::Hold(osd_command::HoldTarget::Button(_)) => Some(Risk::Unread),
+        // A click, drag or scroll could work any control, and none can be read.
+        Command::Click { .. } | Command::Drag { .. } | Command::Scroll { .. } => Some(Risk::Unread),
+        // Everything else (typing, opening, finding) is refused or handled before acting.
+        _ => None,
+    }
+}
+
 impl Worker {
     fn run(self, queue: mpsc::Receiver<Work>) {
         let mut capturer: Option<ScreenCapturer> = None;
@@ -1651,10 +1680,35 @@ impl Worker {
         Ok(())
     }
 
+    /// Asks the person to approve `command` on the confirm chip when it could be risky.
+    /// No answer, or a stop, is no. Never by voice: a spoken "yes" could come from the page
+    /// or from the model's own speech.
+    fn confirm_if_risky(&self, command: &Command, turn: u64) -> Result<(), String> {
+        let held = lock(&self.executor).held_modifiers();
+        let Some(risk) = unconfirmed_risk(command, held) else {
+            return Ok(());
+        };
+        let should_stop = || IS_SHUTTING_DOWN.load(Ordering::SeqCst) || self.is_stale(turn);
+        session_log::record("confirm", &format!("asked to {}", risk.describe()));
+        let is_allowed = self.overlay.ask(&crate::risk::question(risk, None), CONFIRM_WAIT, &should_stop);
+        session_log::record("confirm", if is_allowed { "allowed" } else { "not allowed" });
+        if should_stop() {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        if !is_allowed {
+            return Err(format!(
+                "the person did not allow this step ({}), so it was not done; do not try it another way, ask them instead",
+                risk.describe()
+            ));
+        }
+        Ok(())
+    }
+
     /// Carries out one input command, then waits `linger` so the app can take it in. Checked
     /// first: that the turn still stands, that the person has not typed, and that the pointer
     /// is where the last command left it.
     fn act(&self, command: &Command, turn: u64, log: &mut CallLog, linger: Duration) -> Result<(), String> {
+        self.confirm_if_risky(command, turn)?;
         let mut executor = lock(&self.executor);
         let _executing = ExecutingGuard::new(&self.shared.is_executing);
         // An interruption from an earlier turn is over once work from the current turn starts.
@@ -1765,6 +1819,33 @@ mod tests {
             refuse_protected_app().unwrap_err(),
             "protected-app detection is unavailable on Linux; risky actions are refused"
         );
+    }
+
+    #[test]
+    fn activations_that_cannot_be_read_are_asked_about() {
+        use crate::risk::Risk;
+        let held = Modifiers::default();
+        let click = Command::Click { button: MouseButton::Left, count: 1, at: None };
+        assert_eq!(unconfirmed_risk(&click, held), Some(Risk::Unread));
+        let scroll = Command::Scroll { dy: 100, dx: 0 };
+        assert_eq!(unconfirmed_risk(&scroll, held), Some(Risk::Unread));
+        let hold = Command::Hold(osd_command::HoldTarget::Button(MouseButton::Left));
+        assert_eq!(unconfirmed_risk(&hold, held), Some(Risk::Unread));
+        // Return could work any focused button.
+        let enter = Command::Press(osd_command::KeyChord::parse("return").expect("parses"));
+        assert_eq!(unconfirmed_risk(&enter, held), Some(Risk::Unread));
+        // A plain shortcut activates nothing.
+        let copy = Command::Press(osd_command::KeyChord::parse("cmd+c").expect("parses"));
+        assert_eq!(unconfirmed_risk(&copy, held), None);
+        // The known risky combinations are named.
+        let send = Command::Press(osd_command::KeyChord::parse("cmd+return").expect("parses"));
+        assert_eq!(unconfirmed_risk(&send, held), Some(Risk::Send));
+        // Moving activates nothing.
+        let move_ = Command::Move {
+            target: osd_command::MoveTarget::Absolute(osd_command::Point::new(10.0, 20.0)),
+            speed: None,
+        };
+        assert_eq!(unconfirmed_risk(&move_, held), None);
     }
 
     #[test]

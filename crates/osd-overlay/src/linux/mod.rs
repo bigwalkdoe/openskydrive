@@ -8,6 +8,7 @@
 //! work there from any thread.
 
 use crate::cursor::Mood;
+use crate::linux::confirm::ConfirmChip;
 use crate::linux::window::OverlayWindow;
 use glib::MainContext;
 use osd_command::{Command, Point};
@@ -18,6 +19,10 @@ use std::time::Duration;
 
 /// How long to wait for the main thread to render a snapshot.
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long to wait for the chip to hide before going on.
+const HIDE_WAIT: Duration = Duration::from_secs(1);
+/// How often the answer is checked for while waiting.
+const ASK_POLL: Duration = Duration::from_millis(250);
 
 /// The GTK main thread's main context, captured when [`install`] runs. Used by
 /// [`OverlayHandle`] to marshal drawing calls to the main thread from any thread.
@@ -25,6 +30,8 @@ static MAIN_CONTEXT: OnceLock<Mutex<Option<MainContext>>> = OnceLock::new();
 
 thread_local! {
     static OVERLAY: std::cell::RefCell<Option<OverlayWindow>> =
+        const { std::cell::RefCell::new(None) };
+    static CHIP: std::cell::RefCell<Option<ConfirmChip>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -86,6 +93,45 @@ impl OverlayHandle {
         Self::on_main(move |overlay| overlay.set_points_per_pixel(points_per_pixel));
     }
 
+    /// Shows the confirm chip with `question` and waits up to `timeout` for the person to
+    /// click Allow or Don't. Any other outcome is no: the time running out, `should_stop`
+    /// turning true, no screen, or the main thread not answering. Blocks the calling
+    /// thread, never the main one.
+    pub fn ask(&self, question: &str, timeout: Duration, should_stop: &dyn Fn() -> bool) -> bool {
+        let (sender, receiver) = mpsc::channel();
+        let deadline = std::time::Instant::now() + timeout;
+        let text = crate::chip_text::chip_text(question, timeout.as_secs());
+        Self::on_chip(move |chip| chip.show(&text, sender));
+        let answer = loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() || should_stop() {
+                break false;
+            }
+            let shown_seconds = left.as_secs();
+            match receiver.recv_timeout(left.min(ASK_POLL)) {
+                Ok(answer) => break answer,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break false,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let seconds_left =
+                        deadline.saturating_duration_since(std::time::Instant::now()).as_secs();
+                    if seconds_left != shown_seconds {
+                        let text = crate::chip_text::chip_text(question, seconds_left);
+                        Self::on_chip(move |chip| chip.set_text(&text));
+                    }
+                }
+            }
+        };
+        // Gone before the step goes on: it would otherwise be read, or clicked, as part of
+        // the app under it. No chip (no screen) drops the sender at once.
+        let (hidden, is_hidden) = mpsc::channel::<()>();
+        Self::on_chip(move |chip| {
+            chip.hide();
+            let _ = hidden.send(());
+        });
+        let _ = is_hidden.recv_timeout(HIDE_WAIT);
+        answer
+    }
+
     /// Renders the overlay to a PNG file, with every drawing complete, and waits until
     /// it is written.
     ///
@@ -117,6 +163,26 @@ impl OverlayHandle {
             .map_err(|_| "the main thread did not render the snapshot in time".to_owned())?
     }
 
+    fn on_chip(work: impl FnOnce(&ConfirmChip) + Send + 'static) {
+        let context = MAIN_CONTEXT.get().and_then(|cell| cell.lock().ok().and_then(|guard| guard.clone()));
+        if let Some(context) = context {
+            context.invoke(move || {
+                CHIP.with(|chip| {
+                    let mut chip = chip.borrow_mut();
+                    if chip.is_none() {
+                        *chip = Some(ConfirmChip::new());
+                    }
+                    match chip.as_ref() {
+                        Some(chip) => work(chip),
+                        None => tracing::warn!("the confirm chip could not be made"),
+                    }
+                });
+            });
+        } else {
+            tracing::warn!("the confirm chip could not be made: the overlay is not installed");
+        }
+    }
+
     fn on_main(work: impl FnOnce(&mut OverlayWindow) + Send + 'static) {
         let context = MAIN_CONTEXT.get().and_then(|cell| cell.lock().ok().and_then(|guard| guard.clone()));
         if let Some(context) = context {
@@ -132,8 +198,18 @@ impl OverlayHandle {
     }
 }
 
+mod confirm;
 mod cursor_layer;
 mod window;
+
+/// Runs the GTK main loop on this thread until the process exits. The overlay and the
+/// confirm chip draw and take clicks on it, so the app's main thread runs it.
+pub fn run_event_loop() -> ! {
+    let context = MainContext::default();
+    let main_loop = glib::MainLoop::new(Some(&context), false);
+    main_loop.run();
+    std::process::exit(0)
+}
 
 /// Converts picture pixels (origin top-left) to overlay surface pixels (origin bottom-left).
 pub(super) fn to_overlay(point: Point, points_per_pixel: f64, height: f64) -> (f64, f64) {
