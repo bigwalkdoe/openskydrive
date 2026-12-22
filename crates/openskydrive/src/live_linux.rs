@@ -12,6 +12,11 @@ use crate::InputBackend;
 use crate::StartOptions;
 use crate::batch::{self, CallLog};
 use crate::gate;
+use crate::live_shared::{
+    CONFIRM_WAIT, ExecutingGuard, HEALTHY_CONNECTION, MAX_PLAYBACK_WAIT, MAX_REFUSALS, SETTLE,
+    SETTLE_POLL, Shared, Signal, WORDS_TIMEOUT, Work, cursor_target, lock, print_line, release,
+    spawn_screen_watch,
+};
 use crate::session_log;
 use anyhow::Context;
 use osd_capture::ScreenCapturer;
@@ -98,11 +103,6 @@ impl EventSink for SessionSink {
 /// The shared executor, for the Linux input sinks.
 type SharedExecutor = Arc<Mutex<Executor<SessionSink>>>;
 
-/// Locks the shared executor.
-fn lock(executor: &SharedExecutor) -> MutexGuard<'_, Executor<SessionSink>> {
-    executor.lock().expect("the executor lock is poisoned")
-}
-
 /// Set once the process is exiting on a signal. Nothing may clear the executor's cancel flag
 /// after this.
 static IS_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
@@ -127,118 +127,6 @@ fn remember_pointer_space(capturer: &ScreenCapturer, picture: (u32, u32)) {
     };
     *POINTER_SPACE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
         Some(PointerSpace { stream, picture, screen: (x, y) });
-}
-
-/// Time for the screen to settle after earlier lines of a call, before a lookup.
-const SETTLE: Duration = Duration::from_millis(350);
-/// Time between two looks at the screen while waiting for it to stop changing.
-const SETTLE_POLL: Duration = Duration::from_millis(60);
-/// A connection that lasted at least this long counts as having worked; one that ended
-/// sooner counts as a failed attempt.
-const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
-/// How long to wait for the words of a sound heard during a pause before treating it as
-/// a request.
-const WORDS_TIMEOUT: Duration = Duration::from_secs(3);
-/// Longest wait for queued speech to finish playing before `--exit-when-idle` exits.
-const MAX_PLAYBACK_WAIT: Duration = Duration::from_secs(120);
-/// How long the person has to approve a risky step on the confirm chip.
-const CONFIRM_WAIT: Duration = Duration::from_secs(15);
-
-/// Work for the worker thread. `turn` is the turn the work belongs to.
-enum Work {
-    Line {
-        call_id: String,
-        line: String,
-        turn: u64,
-    },
-    Finish {
-        call_id: String,
-        turn: u64,
-        is_complete: bool,
-    },
-    /// The batch was cut off; drop its state and release what it held.
-    Abort {
-        call_id: String,
-    },
-    Picture,
-    /// The session was renewed: forget open batches and let go of everything.
-    Reset,
-    /// Send a picture if the screen changed by itself and nothing is running.
-    Watch,
-    /// Send typed text, after any picture queued before it.
-    Say(String),
-    /// Ask for a reply to what the person said, after any picture queued before it.
-    Reply,
-    /// Call a tool of an added app.
-    Tool {
-        call_id: String,
-        name: String,
-        arguments: String,
-        turn: u64,
-    },
-}
-
-/// What the conductor reacts to.
-enum Signal {
-    /// Something from the model.
-    Engine(EngineEvent),
-    /// The connection ended and a new session is being started.
-    Reconnecting,
-    /// The words of a piece of speech heard during a pause did not arrive in time.
-    WordsOverdue(String),
-}
-
-/// State shared between the conductor and the worker.
-struct Shared {
-    /// Set when the person presses a key; cleared when a new batch begins.
-    has_person_typed: AtomicBool,
-    /// True while a command is being carried out.
-    is_executing: AtomicBool,
-    /// True while a screen check is waiting in the worker's queue.
-    is_watch_queued: AtomicBool,
-    /// True while the assistant is paused because of a sound: no new command may start.
-    is_held: AtomicBool,
-    /// True from the moment a reply is known to be coming until it starts.
-    is_reply_expected: AtomicBool,
-    /// True while the model is producing a reply. Kept for the cursor.
-    is_replying: AtomicBool,
-    /// True from the start of a sound in the microphone until it ends. Kept for the cursor.
-    is_person_speaking: AtomicBool,
-    /// True while a position is being looked up. Kept for the cursor.
-    is_looking: AtomicBool,
-    /// True while the assistant waits for its name (`--wake-word`): nothing from the
-    /// microphone or the screen is sent.
-    is_asleep: AtomicBool,
-    inputs: UnboundedSender<EngineInput>,
-    turn: AtomicU64,
-    /// Set while the executor should stop what it is doing.
-    cancel: Arc<AtomicBool>,
-    /// The task being worked on, and what the model was told about it.
-    task: Mutex<TaskDesk>,
-    /// When the session began; task times count from here.
-    started: Instant,
-}
-
-impl Shared {
-    fn turn(&self) -> u64 {
-        self.turn.load(Ordering::SeqCst)
-    }
-
-    fn send(&self, input: EngineInput) {
-        // A closed channel means the session is over and the process is about to exit.
-        let _ = self.inputs.send(input);
-    }
-
-    /// The task desk. A panic while it was held cannot leave it half changed in a way that
-    /// matters more than losing the task, so a poisoned lock is used as it is.
-    fn task(&self) -> MutexGuard<'_, TaskDesk> {
-        self.task.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// The time since the session began, the clock of its tasks.
-    fn now(&self) -> Duration {
-        self.started.elapsed()
-    }
 }
 
 /// Runs a live session until the connection ends or the process is interrupted.
@@ -553,31 +441,6 @@ fn spawn_cursor_mood(overlay: OverlayHandle, shared: Arc<Shared>, playback: Opti
     });
 }
 
-/// Asks the worker at regular intervals to check whether the screen changed. One check at
-/// most waits in the queue, so a busy worker is never flooded.
-fn spawn_screen_watch(
-    seconds: f64,
-    shared: Arc<Shared>,
-    is_ready: Arc<AtomicBool>,
-    work: mpsc::Sender<Work>,
-) {
-    if seconds <= 0.0 {
-        return;
-    }
-    let interval = Duration::from_secs_f64(seconds.clamp(1.0, 600.0));
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(interval);
-            if !is_ready.load(Ordering::SeqCst) || shared.is_watch_queued.swap(true, Ordering::SeqCst) {
-                continue;
-            }
-            if work.send(Work::Watch).is_err() {
-                return;
-            }
-        }
-    });
-}
-
 /// Runs the connection on its own thread. When a session ends by itself (the service's
 /// time limit, a dropped network) a new one is started on the same channels; the process
 /// exits when the app closes its side or the connection keeps failing.
@@ -664,13 +527,6 @@ fn spawn_network(
             while inputs.try_recv().is_ok() {}
         }
     });
-}
-
-/// Lifts every held key and button.
-fn release(executor: &SharedExecutor) {
-    if let Err(error) = lock(executor).release_all() {
-        tracing::error!(%error, "could not release held input");
-    }
 }
 
 /// Exit status used when the process is interrupted by a signal, following shell convention.
@@ -1061,13 +917,6 @@ impl Conductor {
     }
 }
 
-fn print_line(speaker: &str, text: &str) {
-    // Text from the service goes to a terminal; control characters could drive it.
-    let text: String = text.chars().filter(|character| !character.is_control()).collect();
-    // A closed stdout only loses the transcript.
-    let _ = writeln!(std::io::stdout().lock(), "{speaker}: {text}");
-}
-
 /// What `find` needs to ask a vision model where things are.
 struct Locator {
     api_key: osd_engine::realtime::ApiKey,
@@ -1079,9 +928,6 @@ struct Locator {
     /// Requests refused in a row for a reason that may lie in the request itself.
     refusals: AtomicU32,
 }
-
-/// Refused lookups in a row after which lookups are turned off for the session.
-const MAX_REFUSALS: u32 = 3;
 
 /// Executes commands and takes pictures, one thing at a time.
 struct Worker {
@@ -1753,32 +1599,6 @@ impl Worker {
         }
         log.set_expected_pointer(after);
         Ok(())
-    }
-}
-
-/// Marks something as going on (a command, a lookup) for as long as it lives.
-struct ExecutingGuard<'a>(&'a AtomicBool);
-
-impl<'a> ExecutingGuard<'a> {
-    fn new(flag: &'a AtomicBool) -> Self {
-        flag.store(true, Ordering::SeqCst);
-        Self(flag)
-    }
-}
-
-impl Drop for ExecutingGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
-
-/// Where a command will leave the pointer, when that is known in advance.
-fn cursor_target(command: &Command) -> Option<Point> {
-    match command {
-        Command::Move { target: MoveTarget::Absolute(point), .. } => Some(*point),
-        Command::Click { at: Some(point), .. } => Some(*point),
-        Command::Drag { path, .. } => path.last().copied(),
-        _ => None,
     }
 }
 

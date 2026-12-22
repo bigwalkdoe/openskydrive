@@ -84,9 +84,7 @@ pub(crate) fn release_input_on_interrupt(executor: Option<SharedExecutor>) -> an
 
 /// Locks the executor, continuing even if another thread panicked while holding the lock:
 /// releasing held input matters more than the poisoned state.
-pub(crate) fn lock(executor: &SharedExecutor) -> MutexGuard<'_, Executor<CgSink>> {
-    executor.lock().unwrap_or_else(PoisonError::into_inner)
-}
+pub(crate) use crate::live_shared::lock;
 
 fn write_snapshot(overlay: &OverlayHandle, path: Option<PathBuf>) {
     let Some(path) = path else {

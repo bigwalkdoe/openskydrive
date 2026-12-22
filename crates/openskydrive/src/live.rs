@@ -17,6 +17,11 @@ use crate::batch::{self, CallLog};
 use crate::doctor::{MicrophoneAccess, microphone_access};
 use crate::gate;
 use crate::reply_setting;
+use crate::live_shared::{
+    CONFIRM_WAIT, ExecutingGuard, HEALTHY_CONNECTION, MAX_PLAYBACK_WAIT, MAX_REFUSALS, SETTLE,
+    SETTLE_POLL, Shared, Signal, WORDS_TIMEOUT, Work, cursor_target, print_line, release,
+    spawn_screen_watch,
+};
 use crate::runner::{self, IS_SHUTTING_DOWN, SharedExecutor, lock};
 use crate::session_log;
 use crate::task_words;
@@ -46,10 +51,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-/// Time for the screen to settle after earlier lines of a call, before a lookup.
-const SETTLE: Duration = Duration::from_millis(350);
-/// How long the confirm chip waits for the person before no answer counts as no.
-const CONFIRM_WAIT: Duration = Duration::from_secs(15);
 /// How much of a chess answer goes into the session log: the move and how to play it.
 const CHESS_LOG_CHARS: usize = 120;
 /// Longest wait for the opponent's reply after a chess move played for the model.
@@ -78,14 +79,6 @@ const PICKER_CHANGED_SQUARES: usize = 3;
 const CHESS_GAME_AWAKE: Duration = Duration::from_secs(180);
 /// `last_chess_call` before any chess move.
 const NO_CHESS_CALL: u64 = u64::MAX;
-/// Time between two looks at the screen while waiting for it to stop changing.
-const SETTLE_POLL: Duration = Duration::from_millis(60);
-/// A connection that lasted at least this long counts as having worked; one that ended
-/// sooner counts as a failed attempt.
-const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
-/// How long to wait for the words of a sound heard during a pause before treating it as
-/// a request.
-const WORDS_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a look at the running task is put off while the person speaks or the model is
 /// busy.
 const TASK_RETRY: Duration = Duration::from_secs(5);
@@ -106,130 +99,6 @@ const PAUSED: &str =
 
 /// How many characters at the end of a reply are looked at for a question.
 const QUESTION_TAIL: usize = 120;
-/// Longest wait for queued speech to finish playing before `--exit-when-idle` exits.
-const MAX_PLAYBACK_WAIT: Duration = Duration::from_secs(120);
-
-/// Work for the worker thread. `turn` is the turn the work belongs to.
-#[derive(Debug, Clone, PartialEq)]
-enum Work {
-    Line {
-        call_id: String,
-        line: String,
-        turn: u64,
-    },
-    Finish {
-        call_id: String,
-        turn: u64,
-        is_complete: bool,
-    },
-    /// The batch was cut off; drop its state and release what it held.
-    Abort {
-        call_id: String,
-    },
-    Picture,
-    /// The session was renewed: forget open batches and let go of everything.
-    Reset,
-    /// Send a picture if the screen changed by itself and nothing is running.
-    Watch,
-    /// Send typed text, after any picture queued before it.
-    Say(String),
-    /// Ask for a reply to what the person said, after any picture queued before it.
-    Reply,
-    /// Call a tool of an added app.
-    Tool {
-        call_id: String,
-        name: String,
-        arguments: String,
-        turn: u64,
-    },
-    /// Remind the model of its task with this text from the app, and ask it to reply.
-    Nudge(String),
-    /// Ask the model to tell the person how the task stands, with this text from the app.
-    /// Unlike a reminder it is sent even when the task no longer runs: that is the news.
-    Tell {
-        text: String,
-        turn: u64,
-    },
-}
-
-/// What the conductor reacts to.
-enum Signal {
-    /// Something from the model.
-    Engine(EngineEvent),
-    /// The person made the stop gesture on the keyboard.
-    StopKey,
-    /// The connection ended and a new session is being started.
-    Reconnecting,
-    /// The person typed or clicked while a task ran, at this session time: they took over,
-    /// unless the click was on the app's own menu.
-    TakenOver { at: Duration },
-    /// The menu's "Pause Task" or "Resume Task", with the task as the menu showed it.
-    TaskToggle(crate::status_item::TaskShown),
-    /// The menu's "Stop Task".
-    TaskStop,
-    /// Time to look at the running task again: its next round may be due, or a reminder
-    /// was put off while the person spoke or the model was busy.
-    TaskCheck,
-    /// The words of a piece of speech heard during a pause did not arrive in time.
-    WordsOverdue(String),
-    /// The assistant went to sleep (`--wake-word`): stop talking and acting.
-    Asleep,
-    /// Something the session cannot go on without failed: stop everything, let go of
-    /// every key and button, and end with this reason.
-    Failed(String),
-}
-
-/// State shared between the conductor and the worker.
-struct Shared {
-    /// When the chess tool was last called, in milliseconds since the session began, or
-    /// [`NO_CHESS_CALL`].
-    last_chess_call: AtomicU64,
-    /// How many times the model was told to carry on a chess game since its last move.
-    chess_nudges: AtomicU32,
-    /// The turn of the last chess call: once the person has spoken since, the model is not
-    /// told to carry on.
-    chess_turn: AtomicU64,
-    /// The person stopped: the next chess call forgets the game it was playing.
-    is_chess_stopped: AtomicBool,
-    /// Set when the person presses a key; cleared when a new batch begins.
-    has_person_typed: AtomicBool,
-    /// True while a command is being carried out.
-    is_executing: AtomicBool,
-    /// True while a screen check is waiting in the worker's queue.
-    is_watch_queued: AtomicBool,
-    /// True while the assistant is paused because of a sound: no new command may start.
-    is_held: AtomicBool,
-    /// True from the moment a reply is known to be coming until it starts.
-    is_reply_expected: AtomicBool,
-    /// True while the model is producing a reply. Kept for the cursor.
-    is_replying: AtomicBool,
-    /// True from the start of a sound in the microphone until it ends. Kept for the cursor.
-    is_person_speaking: AtomicBool,
-    /// How loud the microphone last was, from 0 to 1, as the bits of an `f32`.
-    microphone_level: AtomicU32,
-    /// True while a position is being looked up. Kept for the cursor.
-    is_looking: AtomicBool,
-    /// True while the assistant waits for its name (`--wake-word`): nothing from the
-    /// microphone or the screen is sent.
-    is_asleep: AtomicBool,
-    inputs: UnboundedSender<EngineInput>,
-    turn: AtomicU64,
-    /// Set while the executor should stop what it is doing.
-    cancel: Arc<AtomicBool>,
-    /// The task being worked on, and what the model was told about it.
-    task: Mutex<TaskDesk>,
-    /// When the session began; task times count from here.
-    started: Instant,
-    /// True while the menu-bar menu is open.
-    is_menu_open: AtomicBool,
-    /// When the menu last opened or closed, in milliseconds of session time plus one; zero
-    /// when it never has.
-    menu_seen: AtomicU64,
-    /// Whether replies are spoken or written, as the menu or the model last set it. Each
-    /// reply request reads it.
-    reply_mode: SharedReplyMode,
-}
-
 impl Shared {
     /// Records that the menu-bar menu opened or closed.
     fn on_menu_shown(&self, is_open: bool) {
@@ -248,26 +117,6 @@ impl Shared {
             0 => false,
             seen => Duration::from_millis(seen - 1) + MENU_CLICK_SLACK >= at,
         }
-    }
-
-    fn turn(&self) -> u64 {
-        self.turn.load(Ordering::SeqCst)
-    }
-
-    fn send(&self, input: EngineInput) {
-        // A closed channel means the session is over and the process is about to exit.
-        let _ = self.inputs.send(input);
-    }
-
-    /// The task desk. A panic while it was held cannot leave it half changed in a way that
-    /// matters more than losing the task, so a poisoned lock is used as it is.
-    fn task(&self) -> MutexGuard<'_, TaskDesk> {
-        self.task.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// The time since the session began, the clock of its tasks.
-    fn now(&self) -> Duration {
-        self.started.elapsed()
     }
 
     /// Notes that a chess game is going on, so waiting for the opponent does not count as
@@ -988,31 +837,6 @@ fn grid_note(name: &str, grid: &osd_command::grid::Grid) -> String {
 /// The longest a web page opened by `open URL` is given to settle before the line ends.
 const OPEN_ADDRESS_WAIT: Duration = Duration::from_millis(5000);
 
-/// Asks the worker at regular intervals to check whether the screen changed. One check at
-/// most waits in the queue, so a busy worker is never flooded.
-fn spawn_screen_watch(
-    seconds: f64,
-    shared: Arc<Shared>,
-    is_ready: Arc<AtomicBool>,
-    work: mpsc::Sender<Work>,
-) {
-    if seconds <= 0.0 {
-        return;
-    }
-    let interval = Duration::from_secs_f64(seconds.clamp(1.0, 600.0));
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(interval);
-            if !is_ready.load(Ordering::SeqCst) || shared.is_watch_queued.swap(true, Ordering::SeqCst) {
-                continue;
-            }
-            if work.send(Work::Watch).is_err() {
-                return;
-            }
-        }
-    });
-}
-
 /// Runs the connection on its own thread. When a session ends by itself (the service's
 /// time limit, a dropped network) a new one is started on the same channels; the process
 /// exits when the app closes its side or the connection keeps failing.
@@ -1099,13 +923,6 @@ fn spawn_network(
             while inputs.try_recv().is_ok() {}
         }
     });
-}
-
-/// Lifts every held key and button.
-fn release(executor: &SharedExecutor) {
-    if let Err(error) = lock(executor).release_all() {
-        tracing::error!(%error, "could not release held input");
-    }
 }
 
 /// The name of the frontmost app when it is one that holds secrets.
@@ -1827,13 +1644,6 @@ fn is_question(spoken: &str) -> bool {
     tail.iter().any(|character| matches!(character, '?' | '？' | '؟'))
 }
 
-fn print_line(speaker: &str, text: &str) {
-    // Text from the service goes to a terminal; control characters could drive it.
-    let text: String = text.chars().filter(|character| !character.is_control()).collect();
-    // A closed stdout only loses the transcript.
-    let _ = writeln!(std::io::stdout().lock(), "{speaker}: {text}");
-}
-
 /// What `find` needs to ask a vision model where things are.
 struct Locator {
     api_key: osd_engine::realtime::ApiKey,
@@ -1847,9 +1657,6 @@ struct Locator {
     /// Requests refused in a row for a reason that may lie in the request itself.
     refusals: AtomicU32,
 }
-
-/// Refused lookups in a row after which lookups are turned off for the session.
-const MAX_REFUSALS: u32 = 3;
 
 /// Executes commands and takes pictures, one thing at a time.
 struct Worker {
@@ -2544,26 +2351,26 @@ impl Worker {
             }
             // Said after the fact, so the model never reads that a move was played when it was
             // not, nor that it was not when only the wait after it ended.
-            let mut outcome = match (is_played, log.has_failed(), pending_choice) {
-                (false, _, _) => format!("Not played with `{drag}`: see below."),
-                (true, _, None) if let Some(piece) = made_queen_instead => format!(
+            let mut outcome = match (is_played, log.has_failed(), pending_choice, made_queen_instead) {
+                (false, _, _, _) => format!("Not played with `{drag}`: see below."),
+                (true, _, None, Some(piece)) => format!(
                     "Dragged with `{drag}`, but the site made the pawn a queen at once, not a {}: the move on the board ends in =Q. Call again with `moves`: {} {}=Q and any reply since.",
                     piece_word(piece),
                     chess.borrow().recent_moves(usize::MAX),
                     play.written().split('=').next().unwrap_or_default()
                 ),
-                (true, _, Some(piece)) => format!(
+                (true, _, Some(piece), _) => format!(
                     "Dragged with `{drag}`: the move is made once the {} is chosen in the site's promotion picker. Click it, then call again with `moves`: {} {} and any reply since.",
                     piece_word(piece),
                     chess.borrow().recent_moves(usize::MAX),
                     play.written()
                 ),
-                (true, true, None) => {
+                (true, true, None, None) => {
                     format!(
                         "Played for you with `{drag}`, but what came after it ended: see below. The move is on the board."
                     )
                 }
-                (true, false, None) => format!("Played for you with `{drag}`."),
+                (true, false, None, None) => format!("Played for you with `{drag}`."),
             };
             if let Some(note) = found_note {
                 outcome = format!("{note} {outcome}");
@@ -3651,32 +3458,6 @@ const READING_NOTICE: &str =
 const WAIT_NAP: Duration = Duration::from_millis(25);
 /// Failed reads of the front window in a row after which a `wait for` gives the reason.
 const WAIT_READ_FAILURES: u32 = 3;
-
-/// Marks something as going on (a command, a lookup) for as long as it lives.
-struct ExecutingGuard<'a>(&'a AtomicBool);
-
-impl<'a> ExecutingGuard<'a> {
-    fn new(flag: &'a AtomicBool) -> Self {
-        flag.store(true, Ordering::SeqCst);
-        Self(flag)
-    }
-}
-
-impl Drop for ExecutingGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
-
-/// Where a command will leave the pointer, when that is known in advance.
-fn cursor_target(command: &Command) -> Option<Point> {
-    match command {
-        Command::Move { target: MoveTarget::Absolute(point), .. } => Some(*point),
-        Command::Click { at: Some(point), .. } => Some(*point),
-        Command::Drag { path, .. } => path.last().copied(),
-        _ => None,
-    }
-}
 
 /// True when a finished tool call still belongs to the active turn and should ask for a reply.
 fn expects_reply_for_call(call_turn: u64, current_turn: u64) -> bool {
