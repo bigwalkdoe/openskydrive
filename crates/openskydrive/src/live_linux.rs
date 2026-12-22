@@ -203,6 +203,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     let (inputs, engine_inputs) = unbounded_channel();
     let shared = Arc::new(Shared {
         has_person_typed: AtomicBool::new(false),
+        has_person_moved_pointer: AtomicBool::new(false),
         is_executing: AtomicBool::new(false),
         is_watch_queued: AtomicBool::new(false),
         is_held: AtomicBool::new(false),
@@ -219,22 +220,34 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     });
     let (signals, signal_queue) = mpsc::channel();
 
-    // Watches the person's own key presses without grabbing anything, so a takeover
-    // ends a running batch. Held until the app exits: the watcher stops when dropped.
-    let _key_monitor = monitor_physical_input({
-        let shared = Arc::clone(&shared);
-        move || {
-            shared.has_person_typed.store(true, Ordering::SeqCst);
-            if shared.is_executing.load(Ordering::SeqCst) {
-                shared.cancel.store(true, Ordering::SeqCst);
+    // Watches the person's own key presses and pointer movement without grabbing
+    // anything, so a takeover ends a running batch. Held until the app exits: the
+    // watcher stops when dropped.
+    let _input_monitor = monitor_physical_input(
+        {
+            let shared = Arc::clone(&shared);
+            move || {
+                shared.has_person_typed.store(true, Ordering::SeqCst);
+                if shared.is_executing.load(Ordering::SeqCst) {
+                    shared.cancel.store(true, Ordering::SeqCst);
+                }
             }
-        }
-    });
-    if _key_monitor.is_none() {
+        },
+        {
+            let shared = Arc::clone(&shared);
+            move || {
+                shared.has_person_moved_pointer.store(true, Ordering::SeqCst);
+                if shared.is_executing.load(Ordering::SeqCst) {
+                    shared.cancel.store(true, Ordering::SeqCst);
+                }
+            }
+        },
+    );
+    if _input_monitor.is_none() {
         session_log::record("error", "the physical input monitor could not start");
         tracing::warn!(
             "the physical input monitor could not start (no readable device in /dev/input; \
-             the input group is needed); typing will not end a running batch"
+             the input group is needed); key presses and pointer movement will not end a running batch"
         );
     }
 

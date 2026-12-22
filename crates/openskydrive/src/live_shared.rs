@@ -137,6 +137,8 @@ pub(crate) enum Signal {
 pub(crate) struct Shared {
     /// Set when the person presses a key; cleared when a new batch begins.
     pub has_person_typed: AtomicBool,
+    /// Set when the person moves the real pointer; cleared when a new batch begins.
+    pub has_person_moved_pointer: AtomicBool,
     /// True while a command is being carried out.
     pub is_executing: AtomicBool,
     /// True while a screen check is waiting in the worker's queue.
@@ -602,6 +604,9 @@ impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> 
         }
         if self.shared.has_person_typed.load(Ordering::SeqCst) {
             return Err(batch::PERSON_TYPED.to_owned());
+        }
+        if self.shared.has_person_moved_pointer.load(Ordering::SeqCst) {
+            return Err(batch::MOUSE_MOVED.to_owned());
         }
         let before = executor.pointer_in_picture().map_err(|error| error.to_string())?;
         if batch::has_pointer_drifted(log.expected_pointer(), before) {
@@ -1769,9 +1774,10 @@ pub(crate) fn print_line(speaker: &str, text: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{speaker}: {text}");
 }
 
-/// The worker's main loop, shared by macOS and Linux. Platform-only arms (the chess tool,
+/// The worker's main loop, used by the Linux port. Platform-only arms (the chess tool,
 /// task nudges and news, and the read-ref bookkeeping) are cfg-gated and resolve in the
-/// impl that expands this, so macOS keeps its helpers and Linux keeps its fail-closed path.
+/// impl that expands this, so macOS keeps its own helpers and Linux keeps its fail-closed
+/// path; converging on this shared code is the goal.
 macro_rules! worker_run {
     () => {
         fn run(self, queue: mpsc::Receiver<Work>) {
@@ -1864,8 +1870,9 @@ macro_rules! worker_run {
                     Work::Line { call_id, line, turn } => {
                         let is_new_call = !calls.contains_key(&call_id);
                         if is_new_call {
-                            // Keys pressed before this batch began say nothing about it.
+                            // Keys/pointer moves before this batch began say nothing about it.
                             self.shared.has_person_typed.store(false, Ordering::SeqCst);
+                            self.shared.has_person_moved_pointer.store(false, Ordering::SeqCst);
                         }
                         let log = calls.entry(call_id).or_default();
                         #[cfg(target_os = "macos")]

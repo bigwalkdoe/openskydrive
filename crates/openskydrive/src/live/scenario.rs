@@ -66,6 +66,7 @@ impl Harness {
         let (inputs, input_queue) = unbounded_channel();
         let shared = Arc::new(Shared {
             has_person_typed: AtomicBool::new(false),
+            has_person_moved_pointer: AtomicBool::new(false),
             is_executing: AtomicBool::new(false),
             last_chess_call: AtomicU64::new(NO_CHESS_CALL),
             chess_nudges: AtomicU32::new(0),
