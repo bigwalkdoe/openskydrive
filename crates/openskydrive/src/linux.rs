@@ -71,7 +71,8 @@ fn run_session(options: crate::RunOptions) -> anyhow::Result<()> {
     let centre = ScreenPoint { x: geometry.width / 2.0, y: geometry.height / 2.0 };
     let sink: SessionSink = match options.input_backend {
         InputBackend::Portal => SessionSink::Portal(
-            LinuxEventSink::new(centre).context("could not open the portal input backend")?,
+            LinuxEventSink::new(centre, (geometry.width as u32, geometry.height as u32))
+                .context("could not open the portal input backend")?,
         ),
         InputBackend::Uinput => SessionSink::Uinput(
             UinputEventSink::new(centre, (geometry.width as u32, geometry.height as u32))

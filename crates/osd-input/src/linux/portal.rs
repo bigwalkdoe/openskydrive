@@ -2,10 +2,12 @@
 //!
 //! The portal grants the app control of the pointer and keyboard once, with a
 //! restore token; later sessions reuse the token so the person is not asked
-//! again. The portal reports neither the pointer position nor a screen cast
+//! again. The portal reports neither the pointer position nor a screen-cast
 //! stream, so the sink tracks the position it sends and answers
-//! `pointer_position` from that. Pointer motion is relative (`NotifyPointerMotion`)
-//! because no screen-cast stream is available without starting one.
+//! `pointer_position` from that. The input session is a combined
+//! RemoteDesktop+ScreenCast session, so absolute moves can use the screencast
+//! stream on that same session; the worker supplies the picture size the
+//! coordinates are scaled from.
 
 use crate::linux::keymap::{SHIFT_KEYSYM, linux_keysym_for_keycode, modifier_keysyms, stroke_for_character};
 use crate::{EventSink, InputError, MouseAction, MouseButton, ScreenPoint};
@@ -16,10 +18,14 @@ use ashpd::desktop::remote_desktop::{
     NotifyPointerMotionAbsoluteOptions, NotifyPointerMotionOptions, RemoteDesktop, SelectDevicesOptions,
     StartOptions,
 };
+use ashpd::zbus;
+use futures_util::StreamExt;
 use osd_command::Modifiers;
+use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 /// The folder the restore token is kept in, under the XDG state directory.
@@ -98,8 +104,10 @@ impl PointerTracker {
     }
 }
 
-/// Where absolute pointer positions go: the screencast stream the compositor maps
-/// them onto. Filled in from the capture side, which owns the stream.
+/// Where absolute pointer positions go: the screencast stream on the input
+/// session, the picture size commands use, and the stream's size in the
+/// compositor's own pixels. The input session supplies the stream; the worker
+/// supplies the picture size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PointerSpace {
     /// The PipeWire node of the screencast stream.
@@ -122,6 +130,134 @@ pub fn stream_position(at: ScreenPoint, space: PointerSpace) -> (f64, f64) {
     (scale(at.x, space.picture.0, space.screen.0), scale(at.y, space.picture.1, space.screen.1))
 }
 
+/// Picks the screencast stream to move the pointer on: the largest stream the
+/// session reported, since a session can expose more than one. Streams without
+/// a usable positive size are ignored; none means absolute moves are not
+/// available and the caller falls back to relative motion.
+fn pick_pointer_stream(streams: &[(u32, Option<(i32, i32)>)]) -> Option<(u32, (u32, u32))> {
+    streams
+        .iter()
+        .filter_map(|(node, size)| {
+            size.and_then(|(width, height)| {
+                let width = u32::try_from(width).ok();
+                let height = u32::try_from(height).ok();
+                match (width, height) {
+                    (Some(width), Some(height)) if width > 0 && height > 0 => Some((*node, (width, height))),
+                    _ => None,
+                }
+            })
+        })
+        .max_by_key(|(_, (width, height))| u64::from(*width) * u64::from(*height))
+}
+
+/// xdg-desktop-portal enum values for the combined session: monitor source,
+/// embedded cursor, and a session that persists until explicitly revoked.
+const SOURCE_TYPE_MONITOR: u32 = 1;
+const CURSOR_MODE_EMBEDDED: u32 = 2;
+const PERSIST_MODE_EXPLICITLY_REVOKED: u32 = 2;
+
+/// ashpd 0.14.3 does not expose a handle token, and the portal only needs a
+/// valid object-path element, so generate a fresh unique one per request.
+fn handle_token() -> String {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+    format!("openskydrive{n}")
+}
+
+/// ashpd 0.14.3 keeps the session path private; its `Debug` output prints it.
+/// Replace this with an API accessor when ashpd provides one.
+fn session_path(session: &Session<RemoteDesktop>) -> Result<zbus::OwnedObjectPath, InputError> {
+    let debug = format!("{session:?}");
+    let inner = debug
+        .strip_prefix("Session(\"")
+        .and_then(|rest| rest.strip_suffix('"'))
+        .ok_or(InputError::EventCreation("could not read the portal session path"))?;
+    zbus::OwnedObjectPath::try_from(inner).map_err(|error| {
+        InputError::EventCreation(Box::leak(format!("invalid portal session path: {error}").into_boxed_str()))
+    })
+}
+
+/// Calls ScreenCast `SelectSources` on the RemoteDesktop session, so the session
+/// has a stream before it is started. The RemoteDesktop Start response then
+/// reports that stream, and absolute pointer moves use a stream from the session
+/// that receives them.
+async fn select_sources_on_session(
+    connection: &zbus::Connection,
+    session: &zbus::OwnedObjectPath,
+    token: &str,
+    restore_token: Option<&str>,
+) -> Result<(), InputError> {
+    let mut options: HashMap<String, zbus::Variant<'static>> = HashMap::new();
+    options.insert("handle_token".into(), zbus::Variant::new(token.to_string()));
+    // MONITOR, single source, embedded cursor, persist until explicitly revoked.
+    options.insert("types".into(), zbus::Variant::new(SOURCE_TYPE_MONITOR));
+    options.insert("multiple".into(), zbus::Variant::new(false));
+    options.insert("cursor_mode".into(), zbus::Variant::new(CURSOR_MODE_EMBEDDED));
+    options.insert("persist_mode".into(), zbus::Variant::new(PERSIST_MODE_EXPLICITLY_REVOKED));
+    if let Some(token) = restore_token {
+        options.insert("restore_token".into(), zbus::Variant::new(token.to_owned()));
+    }
+
+    let proxy = zbus::Proxy::new(
+        connection,
+        "org.freedesktop.portal.ScreenCast",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Desktop",
+    )
+    .await
+    .map_err(|error| {
+        InputError::EventCreation(Box::leak(
+            format!("could not open the ScreenCast portal: {error}").into_boxed_str(),
+        ))
+    })?;
+    let reply = proxy.call_method("SelectSources", &(session.clone(), &options)).await.map_err(|error| {
+        InputError::EventCreation(Box::leak(
+            format!("could not select screen sources: {error}").into_boxed_str(),
+        ))
+    })?;
+    let request: zbus::OwnedObjectPath = reply.body().deserialize().map_err(|error| {
+        InputError::EventCreation(Box::leak(
+            format!("could not read the source request: {error}").into_boxed_str(),
+        ))
+    })?;
+
+    let request_proxy = zbus::Proxy::new(
+        connection,
+        "org.freedesktop.portal.Request",
+        request,
+        "org.freedesktop.portal.Desktop",
+    )
+    .await
+    .map_err(|error| {
+        InputError::EventCreation(Box::leak(
+            format!("could not open the portal request: {error}").into_boxed_str(),
+        ))
+    })?;
+    let response = request_proxy
+        .receive_signal("Response")
+        .await
+        .map_err(|error| {
+            InputError::EventCreation(Box::leak(
+                format!("could not wait for the source dialog: {error}").into_boxed_str(),
+            ))
+        })?
+        .next()
+        .await
+        .ok_or(InputError::EventCreation("the source dialog ended without a response"))?;
+    let (status, _results): (u32, HashMap<String, zbus::OwnedVariant>) =
+        response.body().deserialize().map_err(|error| {
+            InputError::EventCreation(Box::leak(
+                format!("could not read the source dialog response: {error}").into_boxed_str(),
+            ))
+        })?;
+    if status != 0 {
+        return Err(InputError::EventCreation(Box::leak(
+            format!("the person denied or closed the source selection ({status})").into_boxed_str(),
+        )));
+    }
+    Ok(())
+}
+
 /// The portal-backed event sink.
 pub struct LinuxEventSink {
     desktop: Option<RemoteDesktop>,
@@ -131,14 +267,16 @@ pub struct LinuxEventSink {
     /// The async runtime used for all portal calls. Created once in `ensure_started`
     /// and reused so we never pay for a runtime per input event.
     runtime: Option<tokio::runtime::Runtime>,
-    /// The screencast stream absolute positions are mapped onto, when known.
-    pointer_space: Option<PointerSpace>,
+    /// The screencast stream on this session, with its size, for absolute moves.
+    pointer_stream: Option<(u32, (u32, u32))>,
+    /// The picture size commands use, updated by the worker from the first frame.
+    picture_size: (u32, u32),
 }
 
 impl LinuxEventSink {
     /// Creates the sink, connected lazily on first use. The async runtime is created once
     /// here and reused for every portal call, instead of a new runtime per event.
-    pub fn new(pointer: ScreenPoint) -> Result<Self, InputError> {
+    pub fn new(pointer: ScreenPoint, picture: (u32, u32)) -> Result<Self, InputError> {
         let runtime =
             tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| {
                 InputError::EventCreation(Box::leak(
@@ -151,14 +289,16 @@ impl LinuxEventSink {
             pointer: PointerTracker::new(pointer),
             started: false,
             runtime: Some(runtime),
-            pointer_space: None,
+            pointer_stream: None,
+            picture_size: picture,
         })
     }
 
-    /// Points the sink at the screencast stream, so moves are sent absolutely instead
-    /// of as relative deltas that acceleration and an unknown start would skew.
-    pub fn set_pointer_space(&mut self, space: Option<PointerSpace>) {
-        self.pointer_space = space;
+    /// Sets the picture size commands use, so absolute moves scale the picture's
+    /// coordinates onto the stream. The worker updates this from the first frame;
+    /// before that it is the size the session was opened with.
+    pub fn set_picture_size(&mut self, size: (u32, u32)) {
+        self.picture_size = size;
     }
 
     /// Opens the portal, selects keyboard and pointer devices, and starts the
@@ -182,10 +322,25 @@ impl LinuxEventSink {
                 ))
             })?;
 
+            // One combined session: select the monitor on this RemoteDesktop session
+            // before starting it, so the stream Start reports belongs to the session
+            // that receives input. Absolute moves use that stream, not a stream from
+            // a separate capture session.
+            let restore = load_restore_token();
+            let session_path = session_path(&session)?;
+            let connection = zbus::Connection::session().await.map_err(|error| {
+                InputError::EventCreation(Box::leak(
+                    format!("could not open the session bus: {error}").into_boxed_str(),
+                ))
+            })?;
+            let token = handle_token();
+            select_sources_on_session(&connection, &session_path, &token, restore.as_deref()).await?;
+            drop(connection);
+
             let mut options = SelectDevicesOptions::default()
                 .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
                 .set_persist_mode(Some(PersistMode::ExplicitlyRevoked));
-            if let Some(token) = load_restore_token() {
+            if let Some(token) = &restore {
                 options = options.set_restore_token(Some(token.as_str()));
             }
             let request = desktop.select_devices(&session, options).await.map_err(|error| {
@@ -212,6 +367,11 @@ impl LinuxEventSink {
             if let Some(token) = selected.restore_token() {
                 save_restore_token(token)?;
             }
+            // The ScreenCast stream is on this session because SelectSources was
+            // called on it; use its node/size for absolute moves.
+            let streams: Vec<(u32, Option<(i32, i32)>)> =
+                selected.streams().iter().map(|stream| (stream.pipe_wire_node_id(), stream.size())).collect();
+            self.pointer_stream = pick_pointer_stream(&streams);
 
             self.desktop = Some(desktop);
             self.session = Some(session);
@@ -253,16 +413,18 @@ impl EventSink for LinuxEventSink {
         let runtime = self.runtime()?;
         match action {
             MouseAction::Move | MouseAction::Drag => {
-                match self.pointer_space {
-                    // Absolute on the stream: exact whatever the start was and however
-                    // the compositor accelerates relative motion.
-                    Some(space) => {
+                // Absolute on the stream from this session: exact whatever the start
+                // was and however the compositor accelerates relative motion. If the
+                // portal did not provide a combined stream, fall back to relative.
+                match self.pointer_stream {
+                    Some((stream, screen)) => {
+                        let space = PointerSpace { stream, picture: self.picture_size, screen };
                         let (x, y) = stream_position(at, space);
                         runtime.block_on(async {
                             desktop
                                 .notify_pointer_motion_absolute(
                                     session,
-                                    space.stream,
+                                    stream,
                                     x,
                                     y,
                                     NotifyPointerMotionAbsoluteOptions::default(),
@@ -540,6 +702,18 @@ mod tests {
         // Each axis scales by its own ratio (a 16:10 screen is not the picture's 16:9).
         let space = PointerSpace { stream: 7, picture: (1280, 800), screen: (1920, 1200) };
         assert_eq!(stream_position(ScreenPoint { x: 1280.0, y: 800.0 }, space), (1920.0, 1200.0));
+    }
+
+    #[test]
+    fn picks_the_largest_sized_stream_for_absolute_moves() {
+        let streams = [(11u32, Some((640, 480))), (12, Some((1920, 1080))), (13, None)];
+        assert_eq!(pick_pointer_stream(&streams), Some((12, (1920, 1080))));
+    }
+
+    #[test]
+    fn no_usable_stream_means_no_absolute_moves() {
+        let streams = [(11u32, None), (12, Some((0, 0)))];
+        assert_eq!(pick_pointer_stream(&streams), None);
     }
 
     #[test]

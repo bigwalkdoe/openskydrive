@@ -47,7 +47,7 @@ pub fn report() -> anyhow::Result<()> {
 
     // Input portal: can the RemoteDesktop sink open?
     let centre = ScreenPoint { x: 640.0, y: 360.0 };
-    let portal_input = LinuxEventSink::new(centre).is_ok();
+    let portal_input = LinuxEventSink::new(centre, (1280, 720)).is_ok();
     writeln!(out, "Input portal (RemoteDesktop): {}", if portal_input { "available" } else { "missing" })?;
     if !portal_input {
         writeln!(out, "  The input portal is not available; the portal backend cannot carry out commands.")?;

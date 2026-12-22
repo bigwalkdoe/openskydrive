@@ -26,7 +26,6 @@ use osd_engine::protocol::SessionSettings;
 use osd_engine::realtime::{ApiKey, RealtimeConfig};
 use osd_engine::task_desk::TaskDesk;
 use osd_engine::{EngineInput, SAMPLE_RATE, instructions};
-use osd_input::linux::portal::PointerSpace;
 use osd_input::linux::{LinuxEventSink, UinputEventSink, monitor_physical_input};
 use osd_input::{EventSink, Executor, ExecutorConfig, InputError, MouseAction, PictureGeometry, ScreenPoint};
 use osd_overlay::install;
@@ -40,6 +39,17 @@ use tokio::sync::mpsc::unbounded_channel;
 enum SessionSink {
     Portal(LinuxEventSink),
     Uinput(UinputEventSink),
+}
+
+impl SessionSink {
+    /// Sets the picture size commands use, so absolute moves scale onto the
+    /// input session's stream. The uinput backend is absolute already.
+    fn set_picture_size(&mut self, size: (u32, u32)) {
+        match self {
+            SessionSink::Portal(sink) => sink.set_picture_size(size),
+            SessionSink::Uinput(_) => {}
+        }
+    }
 }
 
 impl EventSink for SessionSink {
@@ -59,10 +69,7 @@ impl EventSink for SessionSink {
         modifiers: Modifiers,
     ) -> Result<(), InputError> {
         match self {
-            SessionSink::Portal(sink) => {
-                sink.set_pointer_space(pointer_space());
-                sink.mouse(action, button, at, click_count, modifiers)
-            }
+            SessionSink::Portal(sink) => sink.mouse(action, button, at, click_count, modifiers),
             SessionSink::Uinput(sink) => sink.mouse(action, button, at, click_count, modifiers),
         }
     }
@@ -102,28 +109,6 @@ type SharedExecutor = Arc<Mutex<Executor<SessionSink>>>;
 /// Set once the process is exiting on a signal. Nothing may clear the executor's cancel flag
 /// after this.
 static IS_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
-
-/// The screencast stream that absolute pointer positions go on, once a capture has
-/// opened it: the capture and input portals are separate sessions, so this is how the
-/// pointer side learns the stream the compositor maps positions onto.
-static POINTER_SPACE: Mutex<Option<PointerSpace>> = Mutex::new(None);
-
-/// The stream for absolute pointer positions, when a capture has opened it.
-fn pointer_space() -> Option<PointerSpace> {
-    *POINTER_SPACE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Records the stream a capture session is using, with the picture size commands use.
-fn remember_pointer_space(capturer: &ScreenCapturer, picture: (u32, u32)) {
-    let Some((stream, screen)) = capturer.stream_info() else {
-        return;
-    };
-    let (Ok(x), Ok(y)) = (u32::try_from(screen.0), u32::try_from(screen.1)) else {
-        return;
-    };
-    *POINTER_SPACE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-        Some(PointerSpace { stream, picture, screen: (x, y) });
-}
 
 /// Runs a live session until the connection ends or the process is interrupted.
 ///
@@ -462,7 +447,7 @@ fn open_sink(backend: InputBackend, picture: (u32, u32)) -> anyhow::Result<Sessi
     let centre = ScreenPoint { x: f64::from(picture.0) / 2.0, y: f64::from(picture.1) / 2.0 };
     match backend {
         InputBackend::Portal => Ok(SessionSink::Portal(
-            LinuxEventSink::new(centre).context("could not open the portal input backend")?,
+            LinuxEventSink::new(centre, picture).context("could not open the portal input backend")?,
         )),
         InputBackend::Uinput => Ok(SessionSink::Uinput(
             UinputEventSink::new(centre, picture)
@@ -705,17 +690,20 @@ fn linux_pre_execute(
     command: &Command,
     _turn: u64,
     _log: &mut CallLog,
-    capturer: &mut Option<ScreenCapturer>,
+    _capturer: &mut Option<ScreenCapturer>,
 ) -> Option<Result<(), String>> {
-    // The capturer is created lazily on the first picture. Once it exists, learn
-    // the screencast stream it opened so pointer input can be absolute: the
-    // capture and input portals are separate sessions, so the pointer side has
-    // to be told the stream explicitly. The worker geometry is the picture the
-    // capturer produces, so it maps 1:1.
-    if let Some(capturer) = capturer.as_ref() {
-        let geometry = worker.geometry();
-        let picture = (geometry.width.round().max(1.0) as u32, geometry.height.round().max(1.0) as u32);
-        remember_pointer_space(capturer, picture);
+    // The input sink scales picture coordinates onto its own combined-session
+    // stream, so it needs the same geometry the executor maps coordinates with,
+    // which is updated from the first frame. The capture and input portals are
+    // separate sessions, so the pointer side no longer takes its stream from
+    // the capturer.
+    {
+        let mut executor = lock(&worker.executor);
+        let picture = (
+            executor.geometry().width.round().max(1.0) as u32,
+            executor.geometry().height.round().max(1.0) as u32,
+        );
+        executor.sink_mut().set_picture_size(picture);
     }
     if matches!(command, Command::Open(_) | Command::OpenAddress(_) | Command::Window(_) | Command::Inspect) {
         // Opening apps and web addresses and arranging windows needs the frontmost app;

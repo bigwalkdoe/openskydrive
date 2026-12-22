@@ -35,9 +35,6 @@ struct CachedSession {
     session: ashpd::desktop::Session<ashpd::desktop::screencast::Screencast>,
     /// The pipe wire node id of the chosen monitor stream.
     node_id: u32,
-    /// The monitor's size in the compositor's own pixels, which the pointer portal
-    /// needs to place the pointer absolutely on the stream.
-    stream_size: (i32, i32),
 }
 
 /// A portal screen capturer that reuses its session across captures.
@@ -97,15 +94,6 @@ impl ScreenCapturer {
     /// # Errors
     /// Returns an error when permission is missing, there is no display, the
     /// portal does not answer in time, or the picture cannot be encoded.
-    /// The screencast stream, once a session is open: its PipeWire node and the
-    /// monitor's size in the compositor's pixels. The pointer portal uses it to place
-    /// the pointer absolutely instead of guessing from relative motion.
-    pub fn stream_info(&self) -> Option<(u32, (i32, i32))> {
-        let cached = self.cached_session.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cached = cached.as_ref()?;
-        Some((cached.node_id, cached.stream_size))
-    }
-
     /// Captures the primary display and returns one frame.
     ///
     /// # Errors
@@ -281,7 +269,6 @@ impl ScreenCapturer {
                 })
                 .ok_or(CaptureError::NoDisplay)?;
             let node_id = stream.pipe_wire_node_id();
-            let stream_size = stream.size().ok_or(CaptureError::NoDisplay)?;
             tracing::debug!(node_id, "the portal offered the largest monitor stream");
 
             let fd: OwnedFd =
@@ -298,7 +285,6 @@ impl ScreenCapturer {
                 screencast,
                 session,
                 node_id,
-                stream_size,
             });
             tracing::debug!(node_id, "cached the portal session for reuse");
 

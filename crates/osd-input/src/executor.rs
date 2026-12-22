@@ -77,6 +77,11 @@ impl<S: EventSink> Executor<S> {
         &self.sink
     }
 
+    /// The sink events are posted to, for callers that need to configure it.
+    pub fn sink_mut(&mut self) -> &mut S {
+        &mut self.sink
+    }
+
     /// A flag that stops execution when set: waits end early and further commands return
     /// [`InputError::Cancelled`]. [`Executor::release_all`] still works after cancelling.
     pub fn cancel_flag(&self) -> Arc<AtomicBool> {
