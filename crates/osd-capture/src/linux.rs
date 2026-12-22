@@ -194,21 +194,32 @@ impl ScreenCapturer {
     /// session is revoked, it is discarded and a fresh one is opened. An
     /// explicit portal denial is respected: we never fall back to spectacle.
     fn grab_frame_cached(&self) -> Result<RawFrame, CaptureError> {
-        // Try the cached session first: open a new PipeWire remote on it and read
-        // one frame. This avoids repeating select_sources on every capture.
-        if let Some(cached) = self.cached_session.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-            let fd = self.runtime.block_on(async {
-                cached.screencast.open_pipe_wire_remote(&cached.session, Default::default()).await.map_err(
-                    |error| CaptureError::System(format!("could not open the screen cast stream: {error}")),
-                )
-            })?;
-            match crate::linux::pipewire::grab_frame(fd, cached.node_id) {
-                Ok(raw) => return Ok(raw),
+        // Take the cached session out so the lock is not held across I/O and cannot be
+        // re-entered by the retry path. If the frame read fails, leave it out and open a
+        // fresh session instead of returning early.
+        let cached = {
+            let mut cached_session = self.cached_session.lock().unwrap_or_else(|p| p.into_inner());
+            cached_session.take()
+        };
+        if let Some(cached) = cached {
+            let frame = self.runtime.block_on(async {
+                let fd = cached
+                    .screencast
+                    .open_pipe_wire_remote(&cached.session, Default::default())
+                    .await
+                    .map_err(|error| {
+                    CaptureError::System(format!("could not open the screen cast stream: {error}"))
+                })?;
+                crate::linux::pipewire::grab_frame(fd, cached.node_id)
+            });
+            match frame {
+                Ok(raw) => {
+                    self.cached_session.lock().unwrap_or_else(|p| p.into_inner()).replace(cached);
+                    return Ok(raw);
+                }
                 Err(error) => {
-                    // The session may have been revoked: drop the cache and retry
-                    // from scratch below.
+                    // The session may have been revoked: drop it and open a fresh one.
                     tracing::debug!(%error, "cached portal session is stale, reopening");
-                    self.cached_session.lock().unwrap_or_else(|p| p.into_inner()).take();
                 }
             }
         }

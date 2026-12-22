@@ -289,9 +289,11 @@ impl EventSink for LinuxEventSink {
             }
             MouseAction::Down | MouseAction::Up => {
                 let button_code = match button {
-                    MouseButton::Left => 1,
-                    MouseButton::Right => 3,
-                    MouseButton::Middle => 2,
+                    // The portal documents Evdev codes: BTN_LEFT 272, BTN_RIGHT 273,
+                    // BTN_MIDDLE 274. X11's 1/2/3 are not accepted.
+                    MouseButton::Left => 272,
+                    MouseButton::Right => 273,
+                    MouseButton::Middle => 274,
                 };
                 let state = if matches!(action, MouseAction::Down | MouseAction::Drag) {
                     KeyState::Pressed
