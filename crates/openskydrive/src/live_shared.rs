@@ -360,6 +360,108 @@ pub(crate) fn spawn_network<S: EventSink + Send + 'static>(
     });
 }
 
+/// Reacts to the model's events. Platform behavior lives in the entry files'
+/// extension impls and in the cfg-gated fields.
+pub(crate) struct Conductor {
+    pub shared: Arc<Shared>,
+    pub work: mpsc::Sender<Work>,
+    pub playback: Option<Playback>,
+    /// Lifts every held key and button.
+    pub let_go: Box<dyn Fn() + Send>,
+    /// Set as the session ends, so nothing new starts.
+    pub is_shutting_down: &'static AtomicBool,
+    pub options: crate::StartOptions,
+    pub is_ready: Arc<AtomicBool>,
+    /// The turn in which each open batch began.
+    pub call_turns: std::collections::HashMap<String, u64>,
+    /// Decides whether a sound from the microphone stops the assistant.
+    pub gate: crate::gate::Gate,
+    /// For timers that report back to this conductor.
+    pub signals: mpsc::Sender<Signal>,
+    /// What was said lately, to hand to a renewed session.
+    pub transcript: crate::batch::Transcript,
+    /// True once the first session has been ready.
+    pub has_started: bool,
+    /// True while the model is producing a reply.
+    pub is_reply_active: bool,
+    /// True from an interruption until the interrupted reply has ended. Batches that
+    /// begin in between belong to that reply and must not run.
+    pub is_reply_interrupted: bool,
+    /// Shows a written reply on the screen for a while; `None` where there is no overlay.
+    #[cfg(target_os = "macos")]
+    pub captions: Option<mpsc::Sender<String>>,
+    /// Where the cost of the API use is added up.
+    #[cfg(target_os = "macos")]
+    pub meter: Arc<osd_engine::cost::Meter>,
+}
+
+impl Conductor {
+    /// Records whether the model is producing a reply, here and for the cursor.
+    pub fn set_reply_active(&mut self, is_active: bool) {
+        self.is_reply_active = is_active;
+        self.shared.is_replying.store(is_active, Ordering::SeqCst);
+    }
+
+    /// The turn a batch belongs to: the turn in which its first line arrived. A batch that
+    /// begins while an interrupted reply is still winding down belongs to the turn before.
+    pub fn turn_of(&mut self, call_id: &str) -> u64 {
+        let current = self.shared.turn();
+        let turn = if self.is_reply_interrupted { current.wrapping_sub(1) } else { current };
+        *self.call_turns.entry(call_id.to_owned()).or_insert(turn)
+    }
+
+    /// True while the assistant is talking or acting, or is about to.
+    pub fn is_busy(&self) -> bool {
+        self.is_reply_active
+            || !self.call_turns.is_empty()
+            || self.shared.is_executing.load(Ordering::SeqCst)
+            || self.shared.is_reply_expected.load(Ordering::SeqCst)
+            || self.playback.as_ref().is_some_and(Playback::is_active)
+    }
+
+    /// Asks the model to answer the person. The request goes through the worker so that it
+    /// follows the picture taken when they spoke; the model must see the screen as it is.
+    pub fn ask_for_reply(&self) {
+        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+        self.send_work(Work::Reply);
+    }
+
+    /// Pauses or resumes the assistant's voice and its next commands, losing neither.
+    pub fn set_held(&self, is_held: bool) {
+        self.shared.is_held.store(is_held, Ordering::SeqCst);
+        if let Some(playback) = &self.playback {
+            playback.set_paused(is_held);
+        }
+    }
+
+    /// The person started speaking: stop talking, stop acting, let go of everything.
+    pub fn interrupt(&mut self) {
+        self.gate.reset();
+        self.shared.is_held.store(false, Ordering::SeqCst);
+        self.shared.is_reply_expected.store(false, Ordering::SeqCst);
+        // Only a reply that is running can be interrupted. When the model is idle, the reply
+        // that follows this speech belongs to the new turn and must run.
+        self.is_reply_interrupted = self.is_reply_active;
+        session_log::record("interrupt", if self.is_reply_active { "during a reply" } else { "while idle" });
+        self.shared.turn.fetch_add(1, Ordering::SeqCst);
+        self.shared.cancel.store(true, Ordering::SeqCst);
+        if let Some(playback) = &self.playback {
+            playback.clear();
+        }
+        // Drops a reply that is owed or on its way, so the model does not talk over the person.
+        self.shared.send(EngineInput::Cancel);
+        // The cancel flag makes a running command return at once, which frees the lock.
+        (self.let_go)();
+        // The model should see the screen as it is when the person speaks.
+        self.send_work(Work::Picture);
+    }
+
+    pub fn send_work(&self, work: Work) {
+        // The worker only stops when the process exits.
+        let _ = self.work.send(work);
+    }
+}
+
 /// Asks the worker at regular intervals to check whether the screen changed.
 pub(crate) fn spawn_screen_watch(
     seconds: f64,
