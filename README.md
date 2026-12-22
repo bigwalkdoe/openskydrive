@@ -136,7 +136,7 @@ git clone https://github.com/OpenSkyDrive/openskydrive.git
 cd openskydrive
 
 # 1. Install system packages.
-sudo dnf install $(scripts/linux-deps.sh | tail -1)
+bash -c "$(scripts/linux-deps.sh)"
 
 # 2. Build the app.
 cargo build -p openskydrive
@@ -152,15 +152,17 @@ cargo build -p openskydrive
 ./scripts/osd setup   # not yet available on Linux; paste the key into the file directly,
                       # or set OPENAI_API_KEY and run the binary directly.
 
-# 5. Talk to it (core loop only: capture, input overlay, key store, session log).
-#    The voice loop, app opening and the overlay are not yet available on Linux.
+# 5. Talk to it (capture, input overlay, key store, session log, and the voice loop).
+#    App opening (`open`/`window`) is not available on Linux yet.
 ./scripts/osd doctor
-./scripts/osd logs
+# `logs` is not available on Linux yet; the session log is written under
+# $XDG_STATE_HOME/openskydrive (or ~/.local/state/openskydrive).
 ```
 
 > The Linux port is a work in progress: the core loop (capture, input, key store, session
-> log, doctor) works, but the voice loop, app opening, overlay, and wake word are not yet
-> available. See the [roadmap](#roadmap) for what is left before Linux is feature-complete.
+> log, doctor), the voice loop and the overlay work; app opening, wake word, `setup`,
+> `logs`, `audio-check` and `cursor-demo` are not yet available. See the [roadmap](#roadmap)
+> for what is left before Linux is feature-complete.
 
 ## Build from source
 
@@ -202,7 +204,7 @@ git clone https://github.com/OpenSkyDrive/openskydrive.git
 cd openskydrive
 
 # 1. Install system packages.
-sudo dnf install $(scripts/linux-deps.sh | tail -1)
+bash -c "$(scripts/linux-deps.sh)"
 
 # 2. Build the app.
 cargo build -p openskydrive
@@ -214,25 +216,26 @@ cargo build -p openskydrive
 printf 'move 400,300\nrect 380,280,420,320 green\n' | ./scripts/osd run
 ```
 
-The voice loop (`start`), app opening, and the overlay are not yet available on Linux; see
-the [roadmap](#roadmap).
+The voice loop (`start`) and overlay work; app opening (`open`/`window`), `setup`, `logs`,
+`audio-check` and `cursor-demo` are not yet available; see the [roadmap](#roadmap).
 
 ## Using it
 
 ```bash
-scripts/osd start                               # talk to it (macOS only; voice loop not on Linux yet)
+scripts/osd start                               # talk to it (macOS and Linux)
 scripts/osd start --say "Open Safari"           # type the first request instead of saying it
 scripts/osd start --no-audio --say "Circle the Apple menu" --exit-when-idle
 
-scripts/osd logs                                # what was said and done in the last session
+scripts/osd logs                                # what was said and done (macOS; not on Linux yet)
 scripts/osd audio-check                         # how well echo cancellation works on this Mac (macOS only)
 scripts/osd doctor                              # permission/backend status (macOS and Linux)
 scripts/osd cursor-demo                         # the assistant's cursor in every state; nothing is clicked (macOS only)
 ```
 
 On Linux, `doctor` reports which backends are available (capture portal, input portal/uinput,
-overlay, key store, session log directory). `run`, `capture` and `logs` work; `start` (the
-voice loop), `audio-check`, `cursor-demo`, and `setup` are not yet available.
+overlay, key store, session log directory). `run`, `capture`, `start` and `doctor` work;
+`logs`, `setup`, `audio-check`, `cursor-demo`, and app opening (`open`/`window`) are not
+yet available.
 
 While a session runs:
 
@@ -355,7 +358,8 @@ each capture instead.
 - [x] On-screen drawing overlay
 - [x] Session log, menu-bar item, automatic session renewal
 - [x] Linux: core loop (capture, input, key store, session log, doctor)
-- [ ] Linux: voice loop, app opening, overlay, wake word
+- [x] Linux: voice loop, overlay
+- [ ] Linux: app opening, wake word
 - [ ] A second model provider (Gemini Live)
 - [ ] Window commands (maximise, minimise, close)
 - [ ] Signed and notarized downloads, so nobody has to build from source

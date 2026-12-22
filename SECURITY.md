@@ -67,13 +67,15 @@ session running unattended, and do not run one while sensitive material is visib
   sensitive apps before starting a session. This gap is accepted for v1.
 - On Linux, physical-key takeover is watched by reading the keyboard devices under
   `/dev/input` without grabbing them, which needs membership of the `input` group (or
-  root). Without that access the monitor cannot start (the session log says so) and
-  takeover is only caught by pointer-drift checks between commands, so a fast physical
-  key press between commands may land before it is caught. Devices are only watched when
-  they look like real hardware (a physical path and letter keys), so the assistant's own
-  injected input is never mistaken for the person; keyboards plugged in mid-session are
-  picked up by a periodic rescan. Run sessions in a controlled environment and stop the
-  session if you need to take over.
+  root). Without that access the monitor cannot start (the session log says so), so
+  neither keyboard nor pointer takeover is caught. Pointer takeover is not detected on
+  Linux: the portal does not report the real pointer position, and the app only knows
+  where it last sent the pointer, so a fast physical pointer movement between commands
+  may not stop the session. Devices are only watched when they look like real hardware
+  (a physical path and letter keys), so the assistant's own injected input is never
+  mistaken for the person; keyboards plugged in mid-session are picked up by a periodic
+  rescan. Run sessions in a controlled environment and stop the session if you need to
+  take over.
 
 ## Reporting a vulnerability
 

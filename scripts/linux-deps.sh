@@ -2,7 +2,7 @@
 # Prints the system packages the Linux port needs for this machine's package manager.
 #
 # Fedora:  sudo dnf install gtk4-devel gtk4-layer-shell-devel libxkbcommon-devel \
-#              alsa-lib-devel pkgconf-pkg-config
+#              alsa-lib-devel pipewire-devel pkgconf-pkg-config
 # Debian/Ubuntu: sudo apt-get install libgtk-4-dev libgtk4-layer-shell-dev \
 #              libpipewire-0.3-dev libxkbcommon-dev libasound2-dev pkg-config
 #
@@ -11,7 +11,7 @@
 set -euo pipefail
 
 if command -v dnf >/dev/null 2>&1; then
-    echo "sudo dnf install gtk4-devel gtk4-layer-shell-devel libxkbcommon-devel alsa-lib-devel pkgconf-pkg-config clang"
+    echo "sudo dnf install gtk4-devel gtk4-layer-shell-devel libxkbcommon-devel alsa-lib-devel pipewire-devel pkgconf-pkg-config clang"
 elif command -v apt-get >/dev/null 2>&1; then
     echo "sudo apt-get install libgtk-4-dev libgtk4-layer-shell-dev libpipewire-0.3-dev libxkbcommon-dev libasound2-dev pkg-config clang"
 else
