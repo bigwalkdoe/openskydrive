@@ -131,6 +131,7 @@ fn build_for(width: u32, height: u32, can_find: bool, is_linux: bool) -> String 
         ""
     } else if can_find {
         "
+
 Search on a web page, in one call:
 click on the search field of the page
 text mechanical keyboards
@@ -356,6 +357,17 @@ mod tests {
         assert!(!text.contains("`window left`"), "Linux offers window commands");
         assert!(!text.contains("`find DESCRIPTION`"), "Linux offers find");
         assert!(text.contains("# Linux notes"));
+    }
+
+    #[test]
+    fn macos_example_keeps_its_blank_line() {
+        let text = build_target(1280, 830, true, false);
+        assert!(
+            text.contains("\n\nSearch on a web page, in one call:"),
+            "the macOS example lost its blank line"
+        );
+        let linux = build_target(1280, 830, true, true);
+        assert!(!linux.contains("Search on a web page, in one call:"), "Linux offers the aimed example");
     }
 
     #[test]

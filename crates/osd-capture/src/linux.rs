@@ -414,14 +414,24 @@ pub fn matches_monitor(
 /// # Errors
 /// Returns an error when the file cannot be written.
 pub fn save_restore_token(path: &Path, token: &str) -> Result<(), CaptureError> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|error| CaptureError::System(format!("could not open the restore token file: {error}")))?
-        .write_all(token.as_bytes())
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            CaptureError::System(format!(
+                "could not create the restore token folder {}: {error}",
+                parent.display()
+            ))
+        })?;
+    }
+    let mut file =
+        std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path).map_err(
+            |error| CaptureError::System(format!("could not open the restore token file: {error}")),
+        )?;
+    // `mode` only applies at creation, so tighten an existing file as well.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|error| {
+        CaptureError::System(format!("could not set the restore token permissions: {error}"))
+    })?;
+    file.write_all(token.as_bytes())
         .map_err(|error| CaptureError::System(format!("could not save the restore token: {error}")))
 }
 

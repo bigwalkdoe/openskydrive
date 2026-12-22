@@ -2815,7 +2815,9 @@ impl Worker {
             let mut outcome = match (is_played, log.has_failed(), pending_choice) {
                 (false, _, _) => format!("Not played with `{drag}`: see below."),
                 (true, _, None) if made_queen_instead.is_some() => {
-                    let piece = made_queen_instead.unwrap();
+                    // A let-chain in a match guard is not available on all rustc
+                    // versions this check supports; bind without unwrapping.
+                    let Some(piece) = made_queen_instead else { unreachable!("guarded by is_some() above") };
                     format!(
                         "Dragged with `{drag}`, but the site made the pawn a queen at once, not a {}: the move on the board ends in =Q. Call again with `moves`: {} {}=Q and any reply since.",
                         piece_word(piece),

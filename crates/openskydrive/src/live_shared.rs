@@ -1,4 +1,5 @@
-//! Shared live-session pieces for macOS (`live`) and Linux (`live_linux`).
+//! Live-session pieces used by the Linux port. macOS keeps its own implementation for now;
+//! the goal is to converge on this shared code.
 //!
 //! The parts of the session that are the same on both platforms: the state the conductor
 //! and the worker share, the messages between them, the timings, and small helpers. What

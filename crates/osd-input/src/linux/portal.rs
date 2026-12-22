@@ -9,6 +9,7 @@
 
 use crate::linux::keymap::{SHIFT_KEYSYM, linux_keysym_for_keycode, modifier_keysyms, stroke_for_character};
 use crate::{EventSink, InputError, MouseAction, MouseButton, ScreenPoint};
+use ashpd::desktop::PersistMode;
 use ashpd::desktop::Session;
 use ashpd::desktop::remote_desktop::{
     DeviceType, KeyState, NotifyKeyboardKeysymOptions, NotifyPointerAxisOptions, NotifyPointerButtonOptions,
@@ -30,6 +31,14 @@ fn restore_token_path() -> PathBuf {
     base.join("openskydrive/portal-restore-token")
 }
 
+/// Loads the saved restore token, if there is one.
+fn load_restore_token() -> Option<String> {
+    std::fs::read_to_string(restore_token_path())
+        .ok()
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty())
+}
+
 /// Saves the restore token for later sessions.
 ///
 /// Written with mode 0600 so the token cannot be read by other users.
@@ -42,24 +51,26 @@ fn save_restore_token(token: &str) -> Result<(), InputError> {
             ))
         })?;
     }
-    let token = token.to_owned();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|error| {
-            InputError::EventCreation(Box::leak(
-                format!("could not open the restore token file: {error}").into_boxed_str(),
-            ))
-        })?
-        .write_all(token.as_bytes())
-        .map_err(|error| {
-            InputError::EventCreation(Box::leak(
-                format!("could not save the restore token: {error}").into_boxed_str(),
-            ))
-        })
+    let mut file =
+        std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path).map_err(
+            |error| {
+                InputError::EventCreation(Box::leak(
+                    format!("could not open the restore token file: {error}").into_boxed_str(),
+                ))
+            },
+        )?;
+    // `mode` only applies at creation, so tighten an existing file as well.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|error| {
+        InputError::EventCreation(Box::leak(
+            format!("could not set the restore token permissions: {error}").into_boxed_str(),
+        ))
+    })?;
+    file.write_all(token.as_bytes()).map_err(|error| {
+        InputError::EventCreation(Box::leak(
+            format!("could not save the restore token: {error}").into_boxed_str(),
+        ))
+    })
 }
 
 /// Tracks the pointer position the sink has sent, for `pointer_position`.
@@ -171,8 +182,12 @@ impl LinuxEventSink {
                 ))
             })?;
 
-            let options =
-                SelectDevicesOptions::default().set_devices(DeviceType::KEYBOARD | DeviceType::POINTER);
+            let mut options = SelectDevicesOptions::default()
+                .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
+                .set_persist_mode(Some(PersistMode::ExplicitlyRevoked));
+            if let Some(token) = load_restore_token() {
+                options = options.set_restore_token(Some(token.as_str()));
+            }
             let request = desktop.select_devices(&session, options).await.map_err(|error| {
                 InputError::EventCreation(Box::leak(
                     format!("the portal refused the devices: {error}").into_boxed_str(),
