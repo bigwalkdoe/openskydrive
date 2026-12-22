@@ -13,15 +13,15 @@ use crate::StartOptions;
 use crate::batch::{self, CallLog};
 use crate::gate;
 use crate::live_shared::{
-    CONFIRM_WAIT, Capture, Conductor, ExecutingGuard, HiddenApp, Locator, Worker, MAX_PLAYBACK_WAIT,
-    Shared, Work, cursor_target, lock, release,
+    CONFIRM_WAIT, Capture, Conductor, HiddenApp, Locator, Worker, MAX_PLAYBACK_WAIT,
+    Shared, Work, lock, release,
     spawn_cursor_mood, spawn_network, spawn_screen_watch,
 };
 use crate::session_log;
 use anyhow::Context;
 use osd_capture::{CaptureError, Region, ScreenCapturer};
 use osd_capture::{ChangeDetector, Frame};
-use osd_command::{Command, Modifiers, MouseButton, parse_line};
+use osd_command::{Command, Modifiers, MouseButton, Point, parse_line};
 use osd_engine::locate::LocateClient;
 use osd_engine::protocol::SessionSettings;
 use osd_engine::realtime::{ApiKey, RealtimeConfig};
@@ -844,81 +844,6 @@ impl Worker<SessionSink, LinuxHooks, ScreenCapturer> {
         }
         Ok(())
     }
-
-    /// Asks the person to approve `command` on the confirm chip when it could be risky.
-    /// No answer, or a stop, is no. Never by voice: a spoken "yes" could come from the page
-    /// or from the model's own speech.
-    fn confirm_if_risky(&self, command: &Command, turn: u64) -> Result<(), String> {
-        let held = lock(&self.executor).held_modifiers();
-        let Some(risk) = unconfirmed_risk(command, held) else {
-            return Ok(());
-        };
-        let should_stop = || IS_SHUTTING_DOWN.load(Ordering::SeqCst) || self.is_stale(turn);
-        session_log::record("confirm", &format!("asked to {}", risk.describe()));
-        let is_allowed = self.overlay.ask(&crate::risk::question(risk, None), CONFIRM_WAIT, &should_stop);
-        session_log::record("confirm", if is_allowed { "allowed" } else { "not allowed" });
-        if should_stop() {
-            return Err(batch::INTERRUPTED.to_owned());
-        }
-        if !is_allowed {
-            return Err(format!(
-                "the person did not allow this step ({}), so it was not done; do not try it another way, ask them instead",
-                risk.describe()
-            ));
-        }
-        Ok(())
-    }
-
-    /// Carries out one input command, then waits `linger` so the app can take it in. Checked
-    /// first: that the turn still stands, that the person has not typed, and that the pointer
-    /// is where the last command left it.
-    fn act(&self, command: &Command, turn: u64, log: &mut CallLog, linger: Duration) -> Result<(), String> {
-        self.confirm_if_risky(command, turn)?;
-        let mut executor = lock(&self.executor);
-        let _executing = ExecutingGuard::new(&self.shared.is_executing);
-        // An interruption from an earlier turn is over once work from the current turn starts.
-        // Checking again after clearing closes the gap in which a new interruption, or the
-        // process shutting down, could set the flag just before it is cleared here.
-        self.shared.cancel.store(false, Ordering::SeqCst);
-        if self.is_stale(turn) || IS_SHUTTING_DOWN.load(Ordering::SeqCst) {
-            self.shared.cancel.store(true, Ordering::SeqCst);
-            return Err(batch::INTERRUPTED.to_owned());
-        }
-        if self.shared.has_person_typed.load(Ordering::SeqCst) {
-            return Err(batch::PERSON_TYPED.to_owned());
-        }
-        let before = executor.pointer_in_picture().map_err(|error| error.to_string())?;
-        if batch::has_pointer_drifted(log.expected_pointer(), before) {
-            return Err(batch::MOUSE_MOVED.to_owned());
-        }
-        if let Some(target) = cursor_target(command) {
-            self.overlay.set_cursor(target);
-        }
-        let explain = |error: osd_input::InputError| {
-            // A key press cancels the running command; say why, not just that it was cancelled.
-            if self.shared.has_person_typed.load(Ordering::SeqCst) {
-                batch::PERSON_TYPED.to_owned()
-            } else {
-                error.to_string()
-            }
-        };
-        executor.execute(command).map_err(explain)?;
-        if !linger.is_zero() {
-            // The executor's own pause, so that an interruption cuts it short.
-            let milliseconds = u64::try_from(linger.as_millis()).unwrap_or(u64::MAX);
-            executor.execute(&Command::Sleep { milliseconds }).map_err(explain)?;
-        }
-        let after = executor.pointer_in_picture().map_err(|error| error.to_string())?;
-        self.overlay.set_cursor(after);
-        if matches!(command, Command::Click { .. } | Command::Drag { .. }) {
-            self.overlay.click_cursor();
-        }
-        if matches!(command, Command::Click { .. }) {
-            log.record_click(after);
-        }
-        log.set_expected_pointer(after);
-        Ok(())
-    }
 }
 
 /// Returns true when the session is running under a Wayland compositor.
@@ -1006,3 +931,32 @@ mod tests {
         let _ = is_running_on_wayland();
     }
 }
+
+impl crate::live_shared::ConfirmRisky for LinuxHooks {
+    fn confirm<S: EventSink + Send + 'static, C: Capture>(
+        worker: &Worker<S, Self, C>,
+        command: &Command,
+        turn: u64,
+        _log: &batch::CallLog,
+    ) -> Result<Option<Point>, String> {
+        let held = lock(&worker.executor).held_modifiers();
+        let Some(risk) = unconfirmed_risk(command, held) else {
+            return Ok(None);
+        };
+        let should_stop = || <Self as crate::live_shared::SessionHooks>::is_shutting_down().load(Ordering::SeqCst) || worker.is_stale(turn);
+        session_log::record("confirm", &format!("asked to {}", risk.describe()));
+        let is_allowed = worker.overlay.ask(&crate::risk::question(risk, None), CONFIRM_WAIT, &should_stop);
+        session_log::record("confirm", if is_allowed { "allowed" } else { "not allowed" });
+        if should_stop() {
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        if !is_allowed {
+            return Err(format!(
+                "the person did not allow this step ({}), so it was not done; do not try it another way, ask them instead",
+                risk.describe()
+            ));
+        }
+        Ok(None)
+    }
+}
+

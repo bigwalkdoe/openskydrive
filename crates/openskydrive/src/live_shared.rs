@@ -253,7 +253,7 @@ pub(crate) trait Capture: 'static {
     ) -> Result<osd_capture::Frame, osd_capture::CaptureError>;
 }
 
-impl<S: EventSink + Send + 'static, H: SessionHooks, C: Capture> Worker<S, H, C> {
+impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> Worker<S, H, C> {
     pub(crate) fn is_stale(&self, turn: u64) -> bool {
         turn != self.shared.turn()
     }
@@ -334,7 +334,7 @@ impl<S: EventSink + Send + 'static, H: SessionHooks, C: Capture> Worker<S, H, C>
 
 }
 
-impl<S: EventSink + Send + 'static, H: SessionHooks, C: Capture> Worker<S, H, C> {
+impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> Worker<S, H, C> {
     pub(crate) fn locate(
         &self,
         targets: &[String],
@@ -544,6 +544,80 @@ impl<S: EventSink + Send + 'static, H: SessionHooks, C: Capture> Worker<S, H, C>
         });
     }
 
+    /// Asks before a risky step with the platform's rules. Returns the pointer the
+    /// platform put the cursor back to, when it did.
+    pub(crate) fn confirm_if_risky(
+        &self,
+        command: &Command,
+        turn: u64,
+        log: &batch::CallLog,
+    ) -> Result<Option<Point>, String> {
+        <H as crate::live_shared::ConfirmRisky>::confirm(self, command, turn, log)
+    }
+}
+
+impl<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> Worker<S, H, C> {
+    pub(crate) fn act(&self, command: &Command, turn: u64, log: &mut batch::CallLog, linger: Duration) -> Result<(), String> {
+        // Before the executor is locked: the question can wait for the person a while.
+        let approved_at = self.confirm_if_risky(command, turn, log)?;
+        if let Some(pointer) = approved_at {
+            // The person moved the pointer to answer, and it was put back: not a takeover.
+            log.set_expected_pointer(pointer);
+        }
+        let mut executor = lock(&self.executor);
+        let _executing = ExecutingGuard::new(&self.shared.is_executing);
+        // An interruption from an earlier turn is over once work from the current turn starts.
+        // Checking again after clearing closes the gap in which a new interruption, or the
+        // process shutting down, could set the flag just before it is cleared here.
+        self.shared.cancel.store(false, Ordering::SeqCst);
+        if self.is_stale(turn) || H::is_shutting_down().load(Ordering::SeqCst) {
+            self.shared.cancel.store(true, Ordering::SeqCst);
+            return Err(batch::INTERRUPTED.to_owned());
+        }
+        if self.shared.has_person_typed.load(Ordering::SeqCst) {
+            return Err(batch::PERSON_TYPED.to_owned());
+        }
+        let before = executor.pointer_in_picture().map_err(|error| error.to_string())?;
+        if batch::has_pointer_drifted(log.expected_pointer(), before) {
+            return Err(batch::MOUSE_MOVED.to_owned());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // The frontmost app was checked already; this covers a protected window that is
+            // visible behind or beside it.
+            runner::touched_places(&mut executor, command, self.geometry)
+                .and_then(|places| runner::refuse_protected_window(&places))
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(target) = cursor_target(command) {
+            self.overlay.set_cursor(target);
+        }
+        let explain = |error: osd_input::InputError| {
+            // A key press cancels the running command; say why, not just that it was cancelled.
+            if self.shared.has_person_typed.load(Ordering::SeqCst) {
+                batch::PERSON_TYPED.to_owned()
+            } else {
+                error.to_string()
+            }
+        };
+        executor.execute(command).map_err(explain)?;
+        if !linger.is_zero() {
+            // The executor's own pause, so that an interruption cuts it short.
+            let milliseconds = u64::try_from(linger.as_millis()).unwrap_or(u64::MAX);
+            executor.execute(&Command::Sleep { milliseconds }).map_err(explain)?;
+        }
+        let after = executor.pointer_in_picture().map_err(|error| error.to_string())?;
+        self.overlay.set_cursor(after);
+        if matches!(command, Command::Click { .. } | Command::Drag { .. }) {
+            self.overlay.click_cursor();
+        }
+        if matches!(command, Command::Click { .. }) {
+            log.record_click(after);
+        }
+        log.set_expected_pointer(after);
+        Ok(())
+    }
+
 }
 
 /// Platform pieces the shared session code needs.
@@ -570,6 +644,18 @@ pub(crate) trait SessionHooks {
     }
 }
 
+/// Asks before a risky step, with the platform's own rules and UI. macOS can show a label
+/// and put the pointer back where it was; Linux only has the confirmation chip and no label,
+/// so its answer carries no pointer.
+pub(crate) trait ConfirmRisky: SessionHooks + Sized {
+    fn confirm<S: EventSink + Send + 'static, C: Capture>(
+        worker: &Worker<S, Self, C>,
+        command: &Command,
+        turn: u64,
+        log: &batch::CallLog,
+    ) -> Result<Option<Point>, String>;
+}
+
 /// What `find` needs to ask a vision model where things are.
 pub(crate) struct Locator {
     pub api_key: osd_engine::realtime::ApiKey,
@@ -586,7 +672,7 @@ pub(crate) struct Locator {
 }
 
 /// Executes commands and takes pictures, one thing at a time.
-pub(crate) struct Worker<S: EventSink + Send + 'static, H: SessionHooks, C: Capture> {
+pub(crate) struct Worker<S: EventSink + Send + 'static, H: SessionHooks + ConfirmRisky, C: Capture> {
     pub locator: Option<Locator>,
     pub geometry: PictureGeometry,
     pub executor: Arc<Mutex<Executor<S>>>,
