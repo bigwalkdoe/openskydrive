@@ -113,10 +113,12 @@ fn build_for(width: u32, height: u32, can_find: bool, is_linux: bool) -> String 
     } else {
         ""
     };
-    // Linux offers neither `find` nor `inspect`, so its aiming text mentions neither.
+    // Linux offers no `read`, `find` or `inspect`, so its aiming text mentions
+    // no lookups; positions come from the picture or an earlier result.
     let aiming = if is_linux {
-        // Linux has no aimed commands: refused before the lookup, so not offered.
-        "- Take every position from a `read` (`at X,Y`).
+        // Linux has no aimed commands and no lookups: refused before the lookup,
+        // so not offered.
+        "- Take every position from the picture or an earlier result.
 - After typing, look at the new picture to see the text in the field before you `press return`. If the text is not there, the click missed: aim again, do not repeat the same position."
     } else if can_find {
         "- Aim with `click on DESCRIPTION`, `move on DESCRIPTION` or `drag on FIRST; SECOND`. They are exact, so do not send `inspect`, `find` or `zoom` first just to get a position.
@@ -356,6 +358,17 @@ mod tests {
         assert!(!text.contains("`drag on FIRST; SECOND`"), "Linux offers aimed drags");
         assert!(!text.contains("`window left`"), "Linux offers window commands");
         assert!(!text.contains("`find DESCRIPTION`"), "Linux offers find");
+        assert!(text.contains("# Linux notes"));
+    }
+
+    #[test]
+    fn linux_instructions_omit_unimplemented_lookup_and_control_commands() {
+        let text = build_target(1280, 830, true, true);
+        for command in
+            ["`read`", "`inspect`", "`press #N`", "`fill #N`", "`pick #N`", "`grid ", "`wait until"]
+        {
+            assert!(!text.contains(command), "Linux offers {command}");
+        }
         assert!(text.contains("# Linux notes"));
     }
 

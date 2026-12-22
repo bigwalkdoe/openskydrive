@@ -6,21 +6,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-# Mirror the workspace lints here so the `unused_dependencies` allow can be
-# scoped to this crate: Cargo does not permit overriding an inherited lint
-# while `lints.workspace = true` is set. `osd-inspect` is used only by the
-# macOS-gated `runner` module, so on Linux it is an unused dependency.
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-missing_docs = "warn"
-
-[lints.clippy]
-unwrap_used = "warn"
-dbg_macro = "deny"
-print_stdout = "warn"
-
-[lints.cargo]
-unused_dependencies = "allow"
+# Lints come from the workspace. `osd-inspect` is macOS-only (the runner and
+# tutor read accessibility), so it is not a dependency on Linux.
+[lints]
+workspace = true
 
 [dependencies]
 anyhow = "1.0.105"
@@ -28,12 +17,10 @@ clap = { version = "4.6.10", features = ["derive"] }
 ctrlc = { version = "3.5.4", features = ["termination"] }
 osd-audio = { version = "0.1.0", path = "../osd-audio" }
 osd-capture = { version = "0.1.0", path = "../osd-capture" }
-osd-chess = { path = "../osd-chess" }
 osd-command = { path = "../osd-command" }
 osd-board = { path = "../osd-board" }
 osd-engine = { version = "0.1.0", path = "../osd-engine" }
 osd-input = { path = "../osd-input" }
-osd-inspect = { version = "0.1.0", path = "../osd-inspect" }
 osd-mcp = { version = "0.1.0", path = "../osd-mcp" }
 osd-overlay = { path = "../osd-overlay" }
 serde_json = "1.0.157"
@@ -42,6 +29,8 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+osd-inspect = { version = "0.1.0", path = "../osd-inspect" }
+osd-chess = { path = "../osd-chess" }
 core-graphics = "0.25.0"
 objc2 = "0.6.5"
 objc2-app-kit = "0.3.2"
