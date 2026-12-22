@@ -1689,3 +1689,151 @@ pub(crate) fn print_line(speaker: &str, text: &str) {
     // A closed stdout only loses the transcript.
     let _ = writeln!(std::io::stdout().lock(), "{speaker}: {text}");
 }
+
+/// The worker's main loop, shared by macOS and Linux. Platform-only arms (the chess tool,
+/// task nudges and news, and the read-ref bookkeeping) are cfg-gated and resolve in the
+/// impl that expands this, so macOS keeps its helpers and Linux keeps its fail-closed path.
+macro_rules! worker_run {
+    () => {
+        fn run(self, queue: mpsc::Receiver<Work>) {
+            let mut capturer: Option<ScreenCapturer> = None;
+            let mut detector = ChangeDetector::default();
+            let mut pace = batch::WatchPace::default();
+            let mut calls: HashMap<String, CallLog> = HashMap::new();
+            for work in queue {
+                match work {
+                    // Asleep, the screen stays on like the microphone.
+                    Work::Picture | Work::Watch if self.shared.is_asleep.load(Ordering::SeqCst) => {
+                        self.shared.is_watch_queued.store(false, Ordering::SeqCst);
+                    }
+                    Work::Picture => {
+                        if let Some(frame) = self.capture(&mut capturer) {
+                            detector.remember(&frame);
+                            #[cfg(target_os = "macos")]
+                            // The model's picture is what a `wait until changed` compares with.
+                            for log in calls.values_mut() {
+                                log.set_before(detector.last());
+                            }
+                            self.shared.send(EngineInput::Picture(frame.jpeg));
+                        }
+                    }
+                    Work::Watch => {
+                        self.shared.is_watch_queued.store(false, Ordering::SeqCst);
+                        // While a batch is open its own result brings the next picture.
+                        if !calls.is_empty() || !pace.may_send() {
+                            continue;
+                        }
+                        let changed = self.capture(&mut capturer).filter(|frame| detector.is_new(frame));
+                        pace.record(changed.is_some());
+                        if let Some(frame) = changed {
+                            detector.remember(&frame);
+                            session_log::record("picture", "the screen changed");
+                            self.shared.send(EngineInput::Picture(frame.jpeg));
+                        }
+                    }
+                    Work::Say(text) => self.shared.send(EngineInput::Text(text)),
+                    Work::Reply => self.shared.send(EngineInput::Reply),
+                    #[cfg(target_os = "macos")]
+                    Work::Tool { call_id, name, arguments, turn }
+                        if name == osd_chess::TOOL_NAME && self.chess.is_some() =>
+                    {
+                        self.chess_move(call_id, &arguments, turn, &mut capturer, &mut detector);
+                    }
+                    Work::Tool { call_id, name, arguments, turn } => {
+                        let report = self.use_tool(&name, &arguments, turn);
+                        // Like a batch, a call from before the person spoke gets no reply of its own.
+                        let should_reply = !self.is_stale(turn);
+                        self.shared.send(EngineInput::CallResult {
+                            call_id,
+                            report,
+                            picture: None,
+                            zoom: None,
+                            should_reply,
+                        });
+                    }
+                    #[cfg(target_os = "macos")]
+                    // A reminder that waited in the queue may be for a task the person has since
+                    // stopped, or come while asleep: then nothing is looked at or asked.
+                    Work::Nudge(_)
+                        if self.shared.is_asleep.load(Ordering::SeqCst)
+                            || !self.shared.task().is_running() =>
+                    {
+                        session_log::record("task", "reminder dropped: the task no longer runs");
+                    }
+                    #[cfg(target_os = "macos")]
+                    Work::Tell { .. } if self.shared.is_asleep.load(Ordering::SeqCst) => {
+                        session_log::record("task", "news dropped: asleep");
+                    }
+                    #[cfg(target_os = "macos")]
+                    // Something newer overtook it, such as Esc Esc after a takeover.
+                    Work::Tell { turn, .. } if self.is_stale(turn) => {
+                        session_log::record("task", "news dropped: overtaken");
+                    }
+                    #[cfg(target_os = "macos")]
+                    Work::Tell { text, .. } => self.shared.send(EngineInput::Announce(text)),
+                    #[cfg(target_os = "macos")]
+                    Work::Nudge(text) => {
+                        // Sent even if the person has just started speaking: like any reply, its
+                        // answer is paused or cut off for them by the gate.
+                        // The reminder asks the model to look: it gets the screen as it is now.
+                        if let Some(frame) = self.capture(&mut capturer) {
+                            detector.remember(&frame);
+                            self.shared.send(EngineInput::Picture(frame.jpeg));
+                        }
+                        self.shared.send(EngineInput::Remind(text));
+                    }
+                    Work::Line { call_id, line, turn } => {
+                        let is_new_call = !calls.contains_key(&call_id);
+                        if is_new_call {
+                            // Keys pressed before this batch began say nothing about it.
+                            self.shared.has_person_typed.store(false, Ordering::SeqCst);
+                        }
+                        let log = calls.entry(call_id).or_default();
+                        #[cfg(target_os = "macos")]
+                        if is_new_call {
+                            log.set_before(detector.last());
+                        }
+                        self.wait_while_held(turn);
+                        #[cfg(target_os = "macos")]
+                        if self.is_stale(turn) || self.shared.is_asleep.load(Ordering::SeqCst) {
+                            log.fail(batch::INTERRUPTED);
+                        } else {
+                            self.run_line(&line, turn, log, &mut capturer);
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        if self.is_stale(turn) {
+                            log.fail(batch::INTERRUPTED);
+                        } else {
+                            self.run_line(&line, turn, log, &mut capturer);
+                        }
+                    }
+                    Work::Reset => {
+                        calls.clear();
+                        #[cfg(target_os = "macos")]
+                        self.forget_refs();
+                        release(&self.executor);
+                    }
+                    Work::Abort { call_id } => {
+                        calls.remove(&call_id);
+                        #[cfg(target_os = "macos")]
+                        self.forget_refs();
+                        release(&self.executor);
+                    }
+                    Work::Finish { call_id, turn, is_complete } => {
+                        let mut log = calls.remove(&call_id).unwrap_or_default();
+                        #[cfg(target_os = "macos")]
+                        if log.last_read() == Some(self.readings_taken.get()) {
+                            self.are_refs_pending.set(false);
+                        }
+                        if !is_complete {
+                            log.fail(batch::CUT_OFF);
+                        }
+                        self.finish(call_id, turn, log, &mut capturer, &mut detector, None);
+                    }
+                }
+            }
+        }
+    };
+}
+
+pub(crate) use worker_run;

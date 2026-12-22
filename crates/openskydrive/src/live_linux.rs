@@ -572,82 +572,7 @@ impl Capture for ScreenCapturer {
 }
 
 impl Worker<SessionSink, LinuxHooks, ScreenCapturer> {
-    fn run(self, queue: mpsc::Receiver<Work>) {
-        let mut capturer: Option<ScreenCapturer> = None;
-        let mut detector = ChangeDetector::default();
-        let mut pace = batch::WatchPace::default();
-        let mut calls: HashMap<String, CallLog> = HashMap::new();
-        for work in queue {
-            match work {
-                // Asleep, the screen stays on this Mac like the microphone.
-                Work::Picture | Work::Watch if self.shared.is_asleep.load(Ordering::SeqCst) => {
-                    self.shared.is_watch_queued.store(false, Ordering::SeqCst);
-                }
-                Work::Picture => {
-                    if let Some(frame) = self.capture(&mut capturer) {
-                        detector.remember(&frame);
-                        self.shared.send(EngineInput::Picture(frame.jpeg));
-                    }
-                }
-                Work::Watch => {
-                    self.shared.is_watch_queued.store(false, Ordering::SeqCst);
-                    // While a batch is open its own result brings the next picture.
-                    if !calls.is_empty() || !pace.may_send() {
-                        continue;
-                    }
-                    let changed = self.capture(&mut capturer).filter(|frame| detector.is_new(frame));
-                    pace.record(changed.is_some());
-                    if let Some(frame) = changed {
-                        detector.remember(&frame);
-                        session_log::record("picture", "the screen changed");
-                        self.shared.send(EngineInput::Picture(frame.jpeg));
-                    }
-                }
-                Work::Say(text) => self.shared.send(EngineInput::Text(text)),
-                Work::Reply => self.shared.send(EngineInput::Reply),
-                Work::Tool { call_id, name, arguments, turn } => {
-                    let report = self.use_tool(&name, &arguments, turn);
-                    // Like a batch, a call from before the person spoke gets no reply of its own.
-                    let should_reply = !self.is_stale(turn);
-                    self.shared.send(EngineInput::CallResult {
-                        call_id,
-                        report,
-                        picture: None,
-                        zoom: None,
-                        should_reply,
-                    });
-                }
-                Work::Line { call_id, line, turn } => {
-                    if !calls.contains_key(&call_id) {
-                        // Keys pressed before this batch began say nothing about it.
-                        self.shared.has_person_typed.store(false, Ordering::SeqCst);
-                    }
-                    let log = calls.entry(call_id).or_default();
-                    self.wait_while_held(turn);
-                    if self.is_stale(turn) {
-                        log.fail(batch::INTERRUPTED);
-                    } else {
-                        self.run_line(&line, turn, log, &mut capturer);
-                    }
-                }
-                Work::Reset => {
-                    calls.clear();
-                    release(&self.executor);
-                }
-                Work::Abort { call_id } => {
-                    calls.remove(&call_id);
-                    release(&self.executor);
-                }
-                Work::Finish { call_id, turn, is_complete } => {
-                    let mut log = calls.remove(&call_id).unwrap_or_default();
-                    if !is_complete {
-                        log.fail(batch::CUT_OFF);
-                    }
-                    self.finish(call_id, turn, log, &mut capturer, &mut detector, None);
-                }
-            }
-        }
-    }
+        worker_run!();
 
     /// Reports a finished batch to the model, with a picture taken after the screen settles.
     /// Waits while the assistant is paused because of a sound. The pause ends when the sound
@@ -849,4 +774,4 @@ fn linux_pre_execute(
 
     None
 }
-
+use crate::live_shared::worker_run;
