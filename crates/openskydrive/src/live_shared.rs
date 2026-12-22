@@ -5,11 +5,13 @@
 //! differs stays in the entry files, and the few enum variants only one platform has are
 //! gated by `cfg`.
 
+use crate::batch;
+use crate::session_log;
 use osd_audio::Playback;
 use osd_command::{Command, MoveTarget, Point};
-#[cfg(target_os = "macos")]
 use osd_engine::reply_mode::SharedReplyMode;
 use osd_engine::task_desk::TaskDesk;
+use osd_engine::realtime::{RealtimeConfig, SessionEnd};
 use osd_engine::{EngineEvent, EngineInput};
 use osd_input::{EventSink, Executor};
 use osd_overlay::cursor::Signals as MoodSignals;
@@ -17,7 +19,7 @@ use osd_overlay::{Mood, OverlayHandle};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 /// Time for the screen to settle after earlier lines of a call, before a lookup.
 pub(crate) const SETTLE: Duration = Duration::from_millis(350);
@@ -257,6 +259,103 @@ pub(crate) fn spawn_cursor_mood(
                     overlay.set_cursor_level(level);
                 }
             }
+        }
+    });
+}
+
+/// Ends the process at once, taking down any MCP servers it started.
+pub(crate) fn exit_process(status: i32) -> ! {
+    osd_mcp::kill_all();
+    std::process::exit(status)
+}
+
+/// Runs the connection on its own thread. When a session ends by itself (the service's
+/// time limit, a dropped network) a new one is started on the same channels; the process
+/// exits when the app closes its side or the connection keeps failing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_network<S: EventSink + Send + 'static>(
+    config: RealtimeConfig,
+    reply_mode: SharedReplyMode,
+    mut inputs: UnboundedReceiver<EngineInput>,
+    should_renew: bool,
+    executor: Arc<Mutex<Executor<S>>>,
+    cancel: Arc<AtomicBool>,
+    signals: mpsc::Sender<Signal>,
+    is_shutting_down: &'static AtomicBool,
+    exit_on_failure: fn(&str) -> !,
+) {
+    std::thread::spawn(move || {
+        // `failure` is `None` for a session the app ended itself.
+        let stop = |failure: Option<&str>| -> ! {
+            // With no session behind them, running and queued commands must stop at once.
+            is_shutting_down.store(true, Ordering::SeqCst);
+            cancel.store(true, Ordering::SeqCst);
+            release(&executor);
+            match failure {
+                Some(reason) => exit_on_failure(reason),
+                None => exit_process(0),
+            }
+        };
+        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let reason = batch::without_key(&error.to_string());
+                session_log::record("error", &format!("session failed: {reason}"));
+                tracing::error!(reason, "session failed");
+                stop(Some(&reason));
+            }
+        };
+        let mut has_worked = false;
+        let mut failures = 0_u32;
+        loop {
+            let started = Instant::now();
+            // Events go straight into the conductor's queue, so everything a session sent is
+            // ahead of the notice that it ended.
+            let event_signals = signals.clone();
+            let mut on_event = move |event| event_signals.send(Signal::Engine(event)).is_ok();
+            let result = runtime.block_on(osd_engine::realtime::run_session(
+                config.clone(),
+                reply_mode.clone(),
+                &mut inputs,
+                &mut on_event,
+            ));
+            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit));
+            let reason = match result {
+                Ok(SessionEnd::InputsClosed) => {
+                    session_log::record("end", "the app closed the session");
+                    tracing::info!("session ended");
+                    stop(None);
+                }
+                Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
+                Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
+                // A service message can quote part of a refused key.
+                Err(error) => batch::without_key(&error.to_string()),
+            };
+            if is_planned || started.elapsed() >= HEALTHY_CONNECTION {
+                has_worked = true;
+                failures = 0;
+            } else {
+                failures += 1;
+            }
+            // A session that never worked is a setup problem (a bad key, no network): retrying
+            // would only delay the message.
+            let delay = match (should_renew, is_planned, has_worked) {
+                (false, _, _) | (true, false, false) => None,
+                (true, true, _) => Some(Duration::ZERO),
+                (true, false, true) => batch::reconnect_delay(failures),
+            };
+            let Some(delay) = delay else {
+                session_log::record("error", &format!("session failed: {reason}"));
+                tracing::error!(reason, "session failed");
+                stop(Some(&reason));
+            };
+            session_log::record("reconnect", &reason);
+            tracing::warn!(reason, "renewing the session");
+            // The conductor only stops when the process exits.
+            let _ = signals.send(Signal::Reconnecting);
+            std::thread::sleep(delay);
+            // What was queued for the old session means nothing to the new one.
+            while inputs.try_recv().is_ok() {}
         }
     });
 }

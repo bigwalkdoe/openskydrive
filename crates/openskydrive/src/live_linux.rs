@@ -15,7 +15,7 @@ use crate::gate;
 use crate::live_shared::{
     CONFIRM_WAIT, ExecutingGuard, HEALTHY_CONNECTION, MAX_PLAYBACK_WAIT, MAX_REFUSALS, SETTLE,
     SETTLE_POLL, Shared, Signal, WORDS_TIMEOUT, Work, cursor_target, lock, print_line, release,
-    spawn_cursor_mood, spawn_screen_watch,
+    spawn_cursor_mood, spawn_network, spawn_screen_watch,
 };
 use crate::session_log;
 use anyhow::Context;
@@ -300,12 +300,16 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
     };
     spawn_network(
         config,
+        // No menu or model setting changes the reply mode on Linux yet.
+        osd_engine::reply_mode::SharedReplyMode::default(),
         engine_inputs,
         // A scripted run has nobody to ask again, so it ends with an error instead.
         !options.exit_when_idle,
         Arc::clone(&executor),
         Arc::clone(&shared.cancel),
         signals.clone(),
+        &IS_SHUTTING_DOWN,
+        exit_on_failure,
     );
 
     let (work, work_queue) = mpsc::channel();
@@ -416,94 +420,6 @@ fn start_audio(
 
 /// How often the cursor's mood is brought up to date.
 const MOOD_INTERVAL: Duration = Duration::from_millis(60);
-
-/// Runs the connection on its own thread. When a session ends by itself (the service's
-/// time limit, a dropped network) a new one is started on the same channels; the process
-/// exits when the app closes its side or the connection keeps failing.
-fn spawn_network(
-    config: RealtimeConfig,
-    mut inputs: UnboundedReceiver<EngineInput>,
-    should_renew: bool,
-    executor: SharedExecutor,
-    cancel: Arc<AtomicBool>,
-    signals: mpsc::Sender<Signal>,
-) {
-    std::thread::spawn(move || {
-        // `failure` is `None` for a session the app ended itself.
-        let stop = |failure: Option<&str>| -> ! {
-            // With no session behind them, running and queued commands must stop at once.
-            IS_SHUTTING_DOWN.store(true, Ordering::SeqCst);
-            cancel.store(true, Ordering::SeqCst);
-            release(&executor);
-            match failure {
-                Some(reason) => exit_on_failure(reason),
-                None => std::process::exit(0),
-            }
-        };
-        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                let reason = batch::without_key(&error.to_string());
-                session_log::record("error", &format!("session failed: {reason}"));
-                tracing::error!(reason, "session failed");
-                stop(Some(&reason));
-            }
-        };
-        let mut has_worked = false;
-        let mut failures = 0_u32;
-        loop {
-            let started = Instant::now();
-            // Events go straight into the conductor's queue, so everything a session sent is
-            // ahead of the notice that it ended.
-            let event_signals = signals.clone();
-            let mut on_event = move |event| event_signals.send(Signal::Engine(event)).is_ok();
-            let reply_mode = SharedReplyMode::default();
-            let result = runtime.block_on(osd_engine::realtime::run_session(
-                config.clone(),
-                reply_mode.clone(),
-                &mut inputs,
-                &mut on_event,
-            ));
-            let is_planned = matches!(result, Ok(SessionEnd::TimeLimit));
-            let reason = match result {
-                Ok(SessionEnd::InputsClosed) => {
-                    session_log::record("end", "the app closed the session");
-                    tracing::info!("session ended");
-                    stop(None);
-                }
-                Ok(SessionEnd::TimeLimit) => "the session reached its time limit".to_owned(),
-                Ok(SessionEnd::ServerClosed) => "the service closed the connection".to_owned(),
-                // A service message can quote part of a refused key.
-                Err(error) => batch::without_key(&error.to_string()),
-            };
-            if is_planned || started.elapsed() >= HEALTHY_CONNECTION {
-                has_worked = true;
-                failures = 0;
-            } else {
-                failures += 1;
-            }
-            // A session that never worked is a setup problem (a bad key, no network): retrying
-            // would only delay the message.
-            let delay = match (should_renew, is_planned, has_worked) {
-                (false, _, _) | (true, false, false) => None,
-                (true, true, _) => Some(Duration::ZERO),
-                (true, false, true) => batch::reconnect_delay(failures),
-            };
-            let Some(delay) = delay else {
-                session_log::record("error", &format!("session failed: {reason}"));
-                tracing::error!(reason, "session failed");
-                stop(Some(&reason));
-            };
-            session_log::record("reconnect", &reason);
-            tracing::warn!(reason, "renewing the session");
-            // The conductor only stops when the process exits.
-            let _ = signals.send(Signal::Reconnecting);
-            std::thread::sleep(delay);
-            // What was queued for the old session means nothing to the new one.
-            while inputs.try_recv().is_ok() {}
-        }
-    });
-}
 
 /// Exit status used when the process is interrupted by a signal, following shell convention.
 const INTERRUPTED_EXIT_CODE: i32 = 130;
