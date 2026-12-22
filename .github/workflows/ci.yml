@@ -29,9 +29,9 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: Lint
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked --features osd-board/macos
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --features osd-board/macos
       - name: Build the app bundle
         run: scripts/bundle.sh release
 
