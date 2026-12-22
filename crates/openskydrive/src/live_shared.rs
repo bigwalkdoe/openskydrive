@@ -6,7 +6,16 @@
 //! gated by `cfg`.
 
 use crate::batch;
+use crate::gate;
+#[cfg(target_os = "macos")]
+use crate::live::{TAKEN_OVER, TASK_RETRY, arm_task_check, is_question, log_service_error};
 use crate::session_log;
+#[cfg(target_os = "macos")]
+use crate::task_words;
+#[cfg(target_os = "macos")]
+use osd_engine::reply_mode::{self, ReplyMode};
+#[cfg(target_os = "macos")]
+use osd_engine::task_desk::Nudge;
 use osd_audio::Playback;
 use osd_command::{Command, MoveTarget, Point};
 use osd_engine::reply_mode::SharedReplyMode;
@@ -480,6 +489,439 @@ impl Conductor {
         self.send_work(Work::Picture);
     }
 
+    pub fn run(mut self, signals: mpsc::Receiver<Signal>) -> Ending {
+        let mut spoken = String::new();
+        let mut had_call = false;
+        // True once the reply sent any sound; a reply with words and no sound was written.
+        #[cfg(target_os = "macos")]
+        let mut had_audio = false;
+        for signal in signals {
+            let event = match signal {
+                Signal::Engine(event) => event,
+                Signal::Reconnecting => {
+                    // Nothing may be sent or carried out until the new session is ready.
+                    self.is_ready.store(false, Ordering::SeqCst);
+                    self.interrupt();
+                    self.set_reply_active(false);
+                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
+                    self.is_reply_interrupted = false;
+                    self.call_turns.clear();
+                    spoken.clear();
+                    had_call = false;
+                    // A reply cut off while speaking says nothing about the next one.
+                    #[cfg(target_os = "macos")]
+                    {
+                        had_audio = false;
+                    }
+                    self.send_work(Work::Reset);
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                Signal::Asleep => {
+                    // Asleep, nothing goes on: what was being said or done stops, as when
+                    // the person interrupts, and so does the task, so no round wakes the
+                    // model. No picture follows, because pictures are not taken while asleep.
+                    self.shared.task().go_to_sleep(self.shared.now());
+                    self.interrupt();
+                    self.set_reply_active(false);
+                    // The sound in progress was cut off and cleared, so its end never comes.
+                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
+                    continue;
+                }
+                Signal::WordsOverdue(item_id) => {
+                    let step = self.gate.on_timeout(&item_id);
+                    self.follow(step);
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                Signal::Failed(reason) => {
+                    // As for the other failures: nothing may keep running or stay held down.
+                    self.is_shutting_down.store(true, Ordering::SeqCst);
+                    self.shared.cancel.store(true, Ordering::SeqCst);
+                    (self.let_go)();
+                    session_log::record("error", &reason);
+                    tracing::error!(reason, "the session cannot go on");
+                    return Ending::Failed(reason);
+                }
+                #[cfg(target_os = "macos")]
+                Signal::StopKey => {
+                    session_log::record("stop", "asked for by the keyboard or the menu bar");
+                    tracing::info!("stopped by the person");
+                    // Stopping everything stops the task too, so nothing nudges it on.
+                    self.shared.task().stop_by_person(self.shared.now());
+                    self.interrupt();
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                Signal::TakenOver { at } => {
+                    if self.shared.is_menu_click(at) {
+                        session_log::record("task", "a click on the menu bar is not taking over");
+                        continue;
+                    }
+                    if self.shared.task().take_over(self.shared.now()) {
+                        session_log::record("task", "paused: the person took over the keyboard or mouse");
+                        // What the assistant was doing stops with it, clicks and keys included,
+                        // and the person hears why it went quiet.
+                        self.interrupt();
+                        self.follow_nudge(Nudge::Tell(TAKEN_OVER.to_owned()));
+                    }
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                Signal::TaskToggle(shown) => {
+                    let word = match shown {
+                        crate::status_item::TaskShown::Paused => task_words::TaskWord::Continue,
+                        crate::status_item::TaskShown::Running => task_words::TaskWord::Pause,
+                        crate::status_item::TaskShown::None => continue,
+                    };
+                    session_log::record("task", &format!("{word:?} from the menu"));
+                    self.on_task_word(word, None);
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                Signal::TaskStop => {
+                    if self.shared.task().is_open() {
+                        session_log::record("task", "stopped from the menu");
+                        self.on_task_word(task_words::TaskWord::Stop, None);
+                    }
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                Signal::TaskCheck => {
+                    // Nothing to do for a task that ended or waits for the person.
+                    if !self.shared.task().is_running() {
+                        continue;
+                    }
+                    // The person's words and the model's own work come first: look again later.
+                    if self.is_busy() || self.is_person_heard() || !self.is_ready.load(Ordering::SeqCst) {
+                        arm_task_check(&self.signals, TASK_RETRY);
+                        continue;
+                    }
+                    let nudge = self.shared.task().check(self.shared.now());
+                    self.follow_nudge(nudge);
+                    continue;
+                }
+            };
+            match event {
+                EngineEvent::Ready => {
+                    self.is_ready.store(true, Ordering::SeqCst);
+                    tracing::info!("ready");
+                    session_log::record("ready", "");
+                    // The person chose written replies: each connection is told. Without sound
+                    // (evaluations) the model is not, so their prompts stay as they were.
+                    #[cfg(target_os = "macos")]
+                    {
+                        let mode = self.shared.reply_mode.get();
+                        if mode == ReplyMode::Text && !self.options.no_audio {
+                            self.shared.send(EngineInput::Context(mode.note().to_owned()));
+                        }
+                    }
+                    if std::mem::replace(&mut self.has_started, true) {
+                        // A renewed session: give it the recent conversation, and on macOS
+                        // the open task's card, then the screen.
+                        #[cfg(target_os = "macos")]
+                        {
+                            let card = self.shared.task().card_for_renewal(self.shared.now());
+                            if let Some(context) = batch::renewal_context(self.transcript.as_context(), card) {
+                                session_log::record("renewal", "handed the conversation and the task");
+                                self.shared.send(EngineInput::Context(context));
+                            }
+                            // A running task lost the reply it was waiting for: look at it again.
+                            if self.shared.task().is_running() {
+                                arm_task_check(&self.signals, TASK_RETRY);
+                            }
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        if let Some(context) = self.transcript.as_context() {
+                            self.shared.send(EngineInput::Context(context));
+                        }
+                        self.send_work(Work::Picture);
+                        continue;
+                    }
+                    self.send_work(Work::Picture);
+                    if let Some(text) = self.options.say.clone() {
+                        session_log::record("typed", &text);
+                        self.transcript.push("User", &text);
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                        self.send_work(Work::Say(text));
+                    }
+                }
+                EngineEvent::SpeechStarted => {
+                    self.shared.is_person_speaking.store(true, Ordering::SeqCst);
+                    let step = self.gate.on_speech_started(self.is_busy());
+                    self.follow(step);
+                }
+                EngineEvent::SpeechStopped { item_id } => {
+                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
+                    let step = self.gate.on_speech_stopped(&item_id);
+                    self.follow(step);
+                }
+                // Audio still arriving from a reply the person interrupted is not played.
+                #[cfg(target_os = "macos")]
+                EngineEvent::Audio(_) if self.is_reply_interrupted => had_audio = true,
+                #[cfg(not(target_os = "macos"))]
+                EngineEvent::Audio(_) if self.is_reply_interrupted => {}
+                EngineEvent::Audio(samples) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        had_audio = true;
+                    }
+                    if let Some(playback) = &self.playback {
+                        playback.push(&samples);
+                    }
+                }
+                EngineEvent::AssistantText(text) => spoken.push_str(&text),
+                EngineEvent::UserText { item_id, text } => {
+                    session_log::record("you", text.trim());
+                    let step = self.gate.on_transcript(&item_id, &text);
+                    // Noise that was heard as a word is not part of the conversation.
+                    let is_noise =
+                        matches!(step, gate::Step::Resume { discard: Some(_), .. } | gate::Step::Discard(_));
+                    if !is_noise {
+                        self.transcript.push("User", &text);
+                        print_line("You", text.trim());
+                    }
+                    // "Stop", "pause" or "continue" about an open task acts at once, without
+                    // waiting for the model to understand it.
+                    // Not while the model waits for the answer to its own question: then a word
+                    // like "Cancel" or "Continue" is that answer.
+                    // Nor while the person is still speaking: their words are not over, and
+                    // acting now would talk over them.
+                    #[cfg(target_os = "macos")]
+                    {
+                        let is_answer = self.shared.task().is_awaiting_answer();
+                        if is_answer && !is_noise {
+                            self.shared.task().answer_heard();
+                        }
+                        let task_word = if is_noise || is_answer || self.gate.is_sound_coming_in() {
+                            None
+                        } else {
+                            task_words::task_word(&text)
+                        };
+                        let is_done = match task_word {
+                            Some(word) if self.shared.task().is_open() => {
+                                session_log::record("task", &format!("the person said {word:?}"));
+                                self.on_task_word(word, Some(&item_id))
+                            }
+                            _ => false,
+                        };
+                        // A word that changed nothing is handled like any other words.
+                        if !is_done {
+                            self.follow(step);
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    self.follow(step);
+                }
+                EngineEvent::CommandLine { call_id, line } => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.send_work(Work::Line { call_id, line, turn });
+                }
+                EngineEvent::CallFinished { call_id, is_complete } => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    // A batch from before the person spoke does not carry the task on.
+                    if expects_reply_for_call(turn, self.shared.turn()) {
+                        self.shared.task().record_act(self.shared.now());
+                    }
+                    self.call_turns.remove(&call_id);
+                    // Only the current turn's batch expects a reply; stale ones return `should_reply: false`.
+                    if expects_reply_for_call(turn, self.shared.turn()) {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.send_work(Work::Finish { call_id, turn, is_complete });
+                }
+                EngineEvent::TaskCall { call_id, name, arguments } => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    // As for a batch: only the current turn's call counts and asks for a reply.
+                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
+                    let report = if should_reply {
+                        self.shared.task().answer(&name, arguments.as_deref(), self.shared.now())
+                    } else {
+                        format!("Not done: {}.", batch::INTERRUPTED)
+                    };
+                    session_log::record(
+                        "task",
+                        &format!("{name}: {}", report.lines().next().unwrap_or_default()),
+                    );
+                    if should_reply {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
+                }
+                EngineEvent::ResponseStarted { is_cancelled } => {
+                    self.set_reply_active(true);
+                    // A reply cancelled as it starts is not the one being waited for.
+                    if !is_cancelled {
+                        self.shared.is_reply_expected.store(false, Ordering::SeqCst);
+                    }
+                    // A reply requested before the interruption is cancelled as it starts;
+                    // anything it still sends belongs to the turn before.
+                    self.is_reply_interrupted |= is_cancelled;
+                }
+                #[cfg(target_os = "macos")]
+                EngineEvent::ToolCall { call_id, name, arguments } if name == reply_mode::TOOL_NAME => {
+                    had_call = true;
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
+                    let report = if should_reply {
+                        self.answer_reply_mode(&arguments)
+                    } else {
+                        format!("Not done: {}.", batch::INTERRUPTED)
+                    };
+                    if should_reply {
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.shared.send(EngineInput::CallResult {
+                        call_id,
+                        report,
+                        picture: None,
+                        zoom: None,
+                        should_reply,
+                    });
+                }
+                EngineEvent::ToolCall { call_id, name, arguments } => {
+                    had_call = true;
+                    // A call that ends while an interrupted reply winds down is the turn before's.
+                    let turn = self.turn_of(&call_id);
+                    self.call_turns.remove(&call_id);
+                    if expects_reply_for_call(turn, self.shared.turn()) {
+                        // An added tool acts for the task as `act` does: it counts toward its limits.
+                        self.shared.task().record_act(self.shared.now());
+                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
+                    }
+                    self.send_work(Work::Tool { call_id, name, arguments, turn });
+                }
+                EngineEvent::CallAborted { call_id } => {
+                    self.call_turns.remove(&call_id);
+                    self.send_work(Work::Abort { call_id });
+                }
+                EngineEvent::ResponseDone { status, is_followup_requested } => {
+                    self.set_reply_active(false);
+                    self.is_reply_interrupted = false;
+                    let did_speak = !spoken.trim().is_empty();
+                    #[cfg(target_os = "macos")]
+                    let is_question = is_question(&spoken);
+                    #[cfg(target_os = "macos")]
+                    let was_written = !std::mem::take(&mut had_audio);
+                    if did_speak {
+                        session_log::record("assistant", spoken.trim());
+                        self.transcript.push("Assistant", &spoken);
+                        print_line("OpenSkyDrive", spoken.trim());
+                        // A written reply is shown on the screen, unless it was stopped.
+                        #[cfg(target_os = "macos")]
+                        if was_written
+                            && status != "cancelled"
+                            && let Some(captions) = &self.captions
+                        {
+                            let _ = captions.send(spoken.trim().to_owned());
+                        }
+                    }
+                    if status != "completed" {
+                        session_log::record("reply", &format!("ended as {status}"));
+                    }
+                    spoken.clear();
+                    tracing::debug!(status, "reply ended");
+                    // A reply without commands means the model is done and waiting for the person.
+                    let is_idle = !had_call && !is_followup_requested && status == "completed";
+                    // Unless a task is still running: a silent stall is reminded to carry on,
+                    // while words to the person wait for their answer.
+                    #[cfg(target_os = "macos")]
+                    {
+                        if is_idle && !self.is_person_heard() {
+                            // A model that went quiet in a chess game, not to ask the person
+                            // something, is told to carry on.
+                            if !(did_speak && is_question)
+                                && let Some(text) = self.shared.chess_nudge()
+                            {
+                                had_call = false;
+                                self.follow_nudge(Nudge::Continue(text));
+                                continue;
+                            }
+                            let now = self.shared.now();
+                            let nudge = if did_speak {
+                                self.shared.task().after_spoken_reply(now, is_question)
+                            } else {
+                                self.shared.task().after_idle_reply(now)
+                            };
+                            if nudge != Nudge::Nothing {
+                                had_call = false;
+                                self.follow_nudge(nudge);
+                                continue;
+                            }
+                        } else if !had_call && !is_followup_requested && self.shared.task().is_running() {
+                            // A reply that failed, or ended while the person was heard, leaves a
+                            // running task with nothing to move it on: look at it again soon.
+                            arm_task_check(&self.signals, TASK_RETRY);
+                        }
+                    }
+                    if self.options.exit_when_idle && is_idle {
+                        #[cfg(target_os = "macos")]
+                        {
+                            self.wait_for_playback();
+                            return Ending::Exit(0);
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        self.exit_after_playback();
+                    }
+                    had_call = false;
+                }
+                EngineEvent::Error(message) if !self.is_ready.load(Ordering::SeqCst) => {
+                    let message = batch::without_key(&message);
+                    session_log::record("error", &format!("the service rejected the session: {message}"));
+                    tracing::error!(message, "the service rejected the session");
+                    return Ending::Failed(format!("the service rejected the session: {message}"));
+                }
+                #[cfg(target_os = "macos")]
+                EngineEvent::Usage(usage) => {
+                    self.meter.add(&self.options.model, &osd_engine::cost::Usage::Reply(usage));
+                }
+                #[cfg(target_os = "macos")]
+                EngineEvent::TranscriptionUsage(usage) => {
+                    let model = osd_engine::cost::TRANSCRIPTION_MODEL;
+                    self.meter.add(model, &osd_engine::cost::Usage::Transcription(usage));
+                }
+                // Counted only by the evaluations.
+                #[cfg(not(target_os = "macos"))]
+                EngineEvent::Usage(_) => {}
+                #[cfg(not(target_os = "macos"))]
+                EngineEvent::TranscriptionUsage(_) => {}
+                EngineEvent::Error(message) => {
+                    // The error may be a refused reply, which then never starts.
+                    self.shared.is_reply_expected.store(false, Ordering::SeqCst);
+                    #[cfg(target_os = "macos")]
+                    {
+                        log_service_error(&message);
+                        // A refused reply leaves a running task with nothing to move it on.
+                        if !self.is_reply_active && self.shared.task().is_running() {
+                            arm_task_check(&self.signals, TASK_RETRY);
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        session_log::record("error", &message);
+                        tracing::warn!(message, "the service reported an error");
+                    }
+                    // With nothing running, no reply will end and trigger the exit below.
+                    if self.options.exit_when_idle && !self.is_reply_active {
+                        return Ending::Exit(1);
+                    }
+                }
+            }
+        }
+        Ending::Closed
+    }
+
     pub fn send_work(&self, work: Work) {
         // The worker only stops when the process exits.
         let _ = self.work.send(work);
@@ -508,6 +950,11 @@ pub(crate) fn spawn_screen_watch(
             }
         }
     });
+}
+
+/// True when a finished tool call still belongs to the active turn and should ask for a reply.
+pub(crate) fn expects_reply_for_call(call_turn: u64, current_turn: u64) -> bool {
+    call_turn == current_turn
 }
 
 /// Where a command will leave the pointer, when that is known in advance.

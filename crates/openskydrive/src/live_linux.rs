@@ -345,7 +345,7 @@ pub fn run_with_key(options: StartOptions, api_key: ApiKey) -> anyhow::Result<()
         is_reply_active: false,
         is_reply_interrupted: false,
     };
-    std::thread::spawn(move || conductor.run(signal_queue));
+    std::thread::spawn(move || conductor.run(signal_queue).end_process(exit_on_failure));
 
     if should_check_for_update {
         let newer_version = Arc::new(std::sync::OnceLock::new());
@@ -481,198 +481,8 @@ fn refuse_protected_app() -> Result<(), String> {
 }
 
 impl Conductor {
-    fn run(mut self, signals: mpsc::Receiver<Signal>) {
-        let mut spoken = String::new();
-        let mut had_call = false;
-        for signal in signals {
-            let event = match signal {
-                Signal::Engine(event) => event,
-                Signal::Reconnecting => {
-                    // Nothing may be sent or carried out until the new session is ready.
-                    self.is_ready.store(false, Ordering::SeqCst);
-                    self.interrupt();
-                    self.set_reply_active(false);
-                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
-                    self.is_reply_interrupted = false;
-                    self.call_turns.clear();
-                    spoken.clear();
-                    had_call = false;
-                    self.send_work(Work::Reset);
-                    continue;
-                }
-                Signal::WordsOverdue(item_id) => {
-                    let step = self.gate.on_timeout(&item_id);
-                    self.follow(step);
-                    continue;
-                }
-            };
-            match event {
-                EngineEvent::Ready => {
-                    self.is_ready.store(true, Ordering::SeqCst);
-                    tracing::info!("ready");
-                    session_log::record("ready", "");
-                    if std::mem::replace(&mut self.has_started, true) {
-                        // A renewed session: give it the recent conversation, then the screen.
-                        if let Some(context) = self.transcript.as_context() {
-                            self.shared.send(EngineInput::Context(context));
-                        }
-                        self.send_work(Work::Picture);
-                        continue;
-                    }
-                    self.send_work(Work::Picture);
-                    if let Some(text) = self.options.say.clone() {
-                        session_log::record("typed", &text);
-                        self.transcript.push("User", &text);
-                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
-                        self.send_work(Work::Say(text));
-                    }
-                }
-                EngineEvent::SpeechStarted => {
-                    self.shared.is_person_speaking.store(true, Ordering::SeqCst);
-                    let step = self.gate.on_speech_started(self.is_busy());
-                    self.follow(step);
-                }
-                EngineEvent::SpeechStopped { item_id } => {
-                    self.shared.is_person_speaking.store(false, Ordering::SeqCst);
-                    let step = self.gate.on_speech_stopped(&item_id);
-                    self.follow(step);
-                }
-                // Audio still arriving from a reply the person interrupted is not played.
-                EngineEvent::Audio(_) if self.is_reply_interrupted => {}
-                EngineEvent::Audio(samples) => {
-                    if let Some(playback) = &self.playback {
-                        playback.push(&samples);
-                    }
-                }
-                EngineEvent::AssistantText(text) => spoken.push_str(&text),
-                EngineEvent::UserText { item_id, text } => {
-                    session_log::record("you", text.trim());
-                    let step = self.gate.on_transcript(&item_id, &text);
-                    // Noise that was heard as a word is not part of the conversation.
-                    let is_noise =
-                        matches!(step, gate::Step::Resume { discard: Some(_), .. } | gate::Step::Discard(_));
-                    if !is_noise {
-                        self.transcript.push("User", &text);
-                        print_line("You", text.trim());
-                    }
-                    self.follow(step);
-                }
-                EngineEvent::CommandLine { call_id, line } => {
-                    had_call = true;
-                    let turn = self.turn_of(&call_id);
-                    self.send_work(Work::Line { call_id, line, turn });
-                }
-                EngineEvent::CallFinished { call_id, is_complete } => {
-                    had_call = true;
-                    let turn = self.turn_of(&call_id);
-                    // A batch from before the person spoke does not carry the task on.
-                    if expects_reply_for_call(turn, self.shared.turn()) {
-                        self.shared.task().record_act(self.shared.now());
-                    }
-                    self.call_turns.remove(&call_id);
-                    // Only the current turn's batch expects a reply; stale ones return `should_reply: false`.
-                    if expects_reply_for_call(turn, self.shared.turn()) {
-                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
-                    }
-                    self.send_work(Work::Finish { call_id, turn, is_complete });
-                }
-                EngineEvent::TaskCall { call_id, name, arguments } => {
-                    had_call = true;
-                    let turn = self.turn_of(&call_id);
-                    self.call_turns.remove(&call_id);
-                    // As for a batch: only the current turn's call counts and asks for a reply.
-                    let should_reply = expects_reply_for_call(turn, self.shared.turn());
-                    let report = if should_reply {
-                        self.shared.task().answer(&name, arguments.as_deref(), self.shared.now())
-                    } else {
-                        format!("Not done: {}.", batch::INTERRUPTED)
-                    };
-                    session_log::record(
-                        "task",
-                        &format!("{name}: {}", report.lines().next().unwrap_or_default()),
-                    );
-                    if should_reply {
-                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
-                    }
-                    self.shared.send(EngineInput::CallResult {
-                        call_id,
-                        report,
-                        picture: None,
-                        zoom: None,
-                        should_reply,
-                    });
-                }
-                EngineEvent::ResponseStarted { is_cancelled } => {
-                    self.set_reply_active(true);
-                    // A reply cancelled as it starts is not the one being waited for.
-                    if !is_cancelled {
-                        self.shared.is_reply_expected.store(false, Ordering::SeqCst);
-                    }
-                    // A reply requested before the interruption is cancelled as it starts;
-                    // anything it still sends belongs to the turn before.
-                    self.is_reply_interrupted |= is_cancelled;
-                }
-                EngineEvent::ToolCall { call_id, name, arguments } => {
-                    had_call = true;
-                    // A call that ends while an interrupted reply winds down is the turn before's.
-                    let turn = self.turn_of(&call_id);
-                    self.call_turns.remove(&call_id);
-                    if expects_reply_for_call(turn, self.shared.turn()) {
-                        // An added tool acts for the task as `act` does: it counts toward its limits.
-                        self.shared.task().record_act(self.shared.now());
-                        self.shared.is_reply_expected.store(true, Ordering::SeqCst);
-                    }
-                    self.send_work(Work::Tool { call_id, name, arguments, turn });
-                }
-                EngineEvent::CallAborted { call_id } => {
-                    self.call_turns.remove(&call_id);
-                    self.send_work(Work::Abort { call_id });
-                }
-                EngineEvent::ResponseDone { status, is_followup_requested } => {
-                    self.set_reply_active(false);
-                    self.is_reply_interrupted = false;
-                    if !spoken.trim().is_empty() {
-                        session_log::record("assistant", spoken.trim());
-                        self.transcript.push("Assistant", &spoken);
-                        print_line("OpenSkyDrive", spoken.trim());
-                    }
-                    if status != "completed" {
-                        session_log::record("reply", &format!("ended as {status}"));
-                    }
-                    spoken.clear();
-                    tracing::debug!(status, "reply ended");
-                    // A reply without commands means the model is done and waiting for the person.
-                    let is_idle = !had_call && !is_followup_requested && status == "completed";
-                    if self.options.exit_when_idle && is_idle {
-                        self.exit_after_playback();
-                    }
-                    had_call = false;
-                }
-                EngineEvent::Error(message) if !self.is_ready.load(Ordering::SeqCst) => {
-                    let message = batch::without_key(&message);
-                    session_log::record("error", &format!("the service rejected the session: {message}"));
-                    tracing::error!(message, "the service rejected the session");
-                    exit_on_failure(&format!("the service rejected the session: {message}"));
-                }
-                // Counted only by the evaluations.
-                EngineEvent::Usage(_) => {}
-                EngineEvent::TranscriptionUsage(_) => {}
-                EngineEvent::Error(message) => {
-                    // The error may be a refused reply, which then never starts.
-                    self.shared.is_reply_expected.store(false, Ordering::SeqCst);
-                    session_log::record("error", &message);
-                    tracing::warn!(message, "the service reported an error");
-                    // With nothing running, no reply will end and trigger the exit below.
-                    if self.options.exit_when_idle && !self.is_reply_active {
-                        std::process::exit(1);
-                    }
-                }
-            }
-        }
-    }
-
     /// Carries out what the gate decided about a sound from the microphone.
-    fn follow(&mut self, step: gate::Step) {
+    pub(crate) fn follow(&mut self, step: gate::Step) {
         match step {
             gate::Step::Nothing => {}
             gate::Step::Look => self.send_work(Work::Picture),
@@ -711,7 +521,7 @@ impl Conductor {
     }
 
     /// Waits for the spoken answer to finish playing, lingers, and exits.
-    fn exit_after_playback(&self) -> ! {
+    pub(crate) fn exit_after_playback(&self) -> ! {
         // Nothing after this point can end a pause, so the rest of the answer is played now.
         self.set_held(false);
         let deadline = Instant::now() + MAX_PLAYBACK_WAIT;
@@ -1413,11 +1223,6 @@ impl Worker {
         log.set_expected_pointer(after);
         Ok(())
     }
-}
-
-/// True when a finished tool call still belongs to the active turn and should ask for a reply.
-fn expects_reply_for_call(call_turn: u64, current_turn: u64) -> bool {
-    call_turn == current_turn
 }
 
 /// Returns true when the session is running under a Wayland compositor.
